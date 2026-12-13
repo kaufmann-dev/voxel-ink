@@ -106,28 +106,18 @@ fn expand_vertex(
         corner = corners[vertex_index];
     }
 
-    var index_position = vec3<f32>(origin) - vec3<f32>(0.5);
-    var u_axis = 0u;
-    var v_axis = 1u;
+    let du = select(0.0, u_length, corner == 1u || corner == 2u);
+    let dv = select(0.0, v_length, corner == 2u || corner == 3u);
+    var offset = vec3<f32>(du, dv, 0.0);
+    var index_normal = vec3<f32>(0.0, 0.0, 1.0);
     if (axis == 0u) {
-        u_axis = 1u;
-        v_axis = 2u;
+        offset = vec3<f32>(0.0, du, dv);
+        index_normal = vec3<f32>(1.0, 0.0, 0.0);
     } else if (axis == 1u) {
-        u_axis = 2u;
-        v_axis = 0u;
-    } else {
-        u_axis = 0u;
-        v_axis = 1u;
+        offset = vec3<f32>(dv, 0.0, du);
+        index_normal = vec3<f32>(0.0, 1.0, 0.0);
     }
-    if (corner == 1u || corner == 2u) {
-        index_position[u_axis] += u_length;
-    }
-    if (corner == 2u || corner == 3u) {
-        index_position[v_axis] += v_length;
-    }
-
-    var index_normal = vec3<f32>(0.0);
-    index_normal[axis] = 1.0;
+    let index_position = vec3<f32>(origin) - vec3<f32>(0.5) + offset;
     if (!positive) {
         index_normal = -index_normal;
     }
@@ -317,8 +307,6 @@ fn snorm_bits(step: u32) -> u32 {
 fn sample_corner(
     quad: CompactQuad,
     axis: u32,
-    u_axis: u32,
-    v_axis: u32,
     corner: u32,
 ) -> u32 {
     let local_origin = quad.origin - params.chunk_origin_and_count.xyz;
@@ -327,10 +315,15 @@ fn sample_corner(
     let v_length = ((quad.packed >> 5u) & 31u) + 1u;
     let maximum_u = corner == 1u || corner == 2u;
     let maximum_v = corner == 2u || corner == 3u;
-    var halo = local_origin + vec3<u32>(1u);
-    halo[axis] = local_origin[axis] + select(0u, 1u, positive);
-    halo[u_axis] += select(0u, u_length - 1u, maximum_u);
-    halo[v_axis] += select(0u, v_length - 1u, maximum_v);
+    let axis_step = select(0u, 1u, positive);
+    let u_step = select(0u, u_length - 1u, maximum_u);
+    let v_step = select(0u, v_length - 1u, maximum_v);
+    var halo = local_origin + vec3<u32>(1u + u_step, 1u + v_step, axis_step);
+    if (axis == 0u) {
+        halo = local_origin + vec3<u32>(axis_step, 1u + u_step, 1u + v_step);
+    } else if (axis == 1u) {
+        halo = local_origin + vec3<u32>(1u + v_step, axis_step, 1u + u_step);
+    }
     let dimensions = params.halo_dimensions.xyz;
     let index = halo.x + dimensions.x * (halo.y + dimensions.y * halo.z);
     return snorm_bits(halo_step(index));
@@ -344,19 +337,10 @@ fn prepare_leak_distance(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     let quad = quads[index];
     let axis = (quad.packed >> 10u) & 3u;
-    var u_axis = 0u;
-    var v_axis = 1u;
-    if (axis == 0u) {
-        u_axis = 1u;
-        v_axis = 2u;
-    } else if (axis == 1u) {
-        u_axis = 2u;
-        v_axis = 0u;
-    }
-    let corner_0 = sample_corner(quad, axis, u_axis, v_axis, 0u);
-    let corner_1 = sample_corner(quad, axis, u_axis, v_axis, 1u);
-    let corner_2 = sample_corner(quad, axis, u_axis, v_axis, 2u);
-    let corner_3 = sample_corner(quad, axis, u_axis, v_axis, 3u);
+    let corner_0 = sample_corner(quad, axis, 0u);
+    let corner_1 = sample_corner(quad, axis, 1u);
+    let corner_2 = sample_corner(quad, axis, 2u);
+    let corner_3 = sample_corner(quad, axis, 3u);
     output_words[index] = vec2<u32>(
         corner_0 | (corner_1 << 16u),
         corner_2 | (corner_3 << 16u),
@@ -409,21 +393,16 @@ fn highlight_vertex_main(
 
     // Depth bias keeps this exact voxel boundary visible over resident geometry.
     let cube_size = 1.0;
-    var index_position = vec3<f32>(origin) - vec3<f32>(cube_size * 0.5);
-    var u_axis = 1u;
-    var v_axis = 2u;
+    let da = select(0.0, cube_size, positive);
+    let du = face_uv.x * cube_size;
+    let dv = face_uv.y * cube_size;
+    var offset = vec3<f32>(da, du, dv);
     if (axis == 1u) {
-        u_axis = 2u;
-        v_axis = 0u;
+        offset = vec3<f32>(dv, da, du);
     } else if (axis == 2u) {
-        u_axis = 0u;
-        v_axis = 1u;
+        offset = vec3<f32>(du, dv, da);
     }
-    if (positive) {
-        index_position[axis] += cube_size;
-    }
-    index_position[u_axis] += face_uv.x * cube_size;
-    index_position[v_axis] += face_uv.y * cube_size;
+    let index_position = vec3<f32>(origin) - vec3<f32>(cube_size * 0.5) + offset;
 
     let world_position = uniforms.index_to_world * vec4<f32>(index_position, 1.0);
 
