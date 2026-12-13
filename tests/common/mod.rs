@@ -1,10 +1,6 @@
 #![allow(dead_code)]
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{fs, path::Path, time::SystemTime};
 
 use voxel_ink::{
     VolumeDocument,
@@ -43,7 +39,7 @@ pub fn try_make_document(
     normalized_non_binary: bool,
 ) -> voxel_ink::Result<VolumeDocument> {
     let source_identity = SourceIdentity {
-        canonical_path: PathBuf::from("/tmp/voxel-ink-test.binvox"),
+        canonical_path: std::env::temp_dir().join("voxel-ink-test.binvox"),
         size: 0,
         modified: SystemTime::UNIX_EPOCH,
         sha256: [0; 32],

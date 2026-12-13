@@ -3260,7 +3260,7 @@ mod tests {
     }
 
     fn state_with_empty_geometry(geometry: VolumeGeometry) -> EngineState {
-        use std::{path::PathBuf, time::SystemTime};
+        use std::time::SystemTime;
 
         use crate::{
             codecs::{BinvoxMetadata, CodecSaveState, SourceVariant},
@@ -3285,7 +3285,7 @@ mod tests {
             NonZeroUsize::MIN,
         );
         let identity = SourceIdentity {
-            canonical_path: PathBuf::from("/tmp/mesh-cancellation-test.binvox"),
+            canonical_path: std::env::temp_dir().join("mesh-cancellation-test.binvox"),
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
             sha256: [0; 32],

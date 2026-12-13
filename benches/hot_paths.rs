@@ -1,4 +1,4 @@
-use std::{hint::black_box, io::Cursor, path::PathBuf, time::SystemTime};
+use std::{hint::black_box, io::Cursor, time::SystemTime};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use voxel_ink::{
@@ -64,7 +64,7 @@ fn leak_distance_document(occupancy: Vec<u8>) -> VolumeDocument {
         identity_geometry(VOLUME_DIMENSIONS),
         occupancy,
         SourceIdentity {
-            canonical_path: PathBuf::from("/tmp/voxel-ink-leak-distance-benchmark.binvox"),
+            canonical_path: std::env::temp_dir().join("voxel-ink-leak-distance-benchmark.binvox"),
             size: 0,
             modified: SystemTime::UNIX_EPOCH,
             sha256: [0; 32],

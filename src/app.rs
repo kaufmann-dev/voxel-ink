@@ -23,6 +23,13 @@ use crate::{
     volume::{DocumentSummary, SliceAxis, SliceImage, SpatialUnits, Tool},
 };
 
+#[cfg(target_os = "macos")]
+const CMD_KEY: &str = "Cmd";
+#[cfg(not(target_os = "macos"))]
+const CMD_KEY: &str = "Ctrl";
+
+const COMMAND_SHIFT: egui::Modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
+
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/voxel-ink.png");
 const BACKGROUND: Color32 = Color32::BLACK;
 const SURFACE: Color32 = Color32::from_gray(8);
@@ -1041,44 +1048,21 @@ impl VoxelInkApp {
         }
         if self.fly_captured {
             for (modifiers, key) in [
-                (egui::Modifiers::CTRL, egui::Key::O),
-                (
-                    egui::Modifiers {
-                        ctrl: true,
-                        shift: true,
-                        ..Default::default()
-                    },
-                    egui::Key::S,
-                ),
-                (egui::Modifiers::CTRL, egui::Key::S),
-                (egui::Modifiers::CTRL, egui::Key::W),
+                (egui::Modifiers::COMMAND, egui::Key::O),
+                (COMMAND_SHIFT, egui::Key::S),
+                (egui::Modifiers::COMMAND, egui::Key::S),
+                (egui::Modifiers::COMMAND, egui::Key::W),
             ] {
                 let _ = consume_shortcut(ctx, modifiers, key);
             }
         }
-        let open = consume_shortcut(ctx, egui::Modifiers::CTRL, egui::Key::O);
-        let save_as = consume_shortcut(
-            ctx,
-            egui::Modifiers {
-                ctrl: true,
-                shift: true,
-                ..Default::default()
-            },
-            egui::Key::S,
-        );
-        let save = consume_shortcut(ctx, egui::Modifiers::CTRL, egui::Key::S);
-        let close = consume_shortcut(ctx, egui::Modifiers::CTRL, egui::Key::W);
-        let redo_shift = consume_shortcut(
-            ctx,
-            egui::Modifiers {
-                ctrl: true,
-                shift: true,
-                ..Default::default()
-            },
-            egui::Key::Z,
-        );
-        let undo = consume_shortcut(ctx, egui::Modifiers::CTRL, egui::Key::Z);
-        let redo_y = consume_shortcut(ctx, egui::Modifiers::CTRL, egui::Key::Y);
+        let open = consume_shortcut(ctx, egui::Modifiers::COMMAND, egui::Key::O);
+        let save_as = consume_shortcut(ctx, COMMAND_SHIFT, egui::Key::S);
+        let save = consume_shortcut(ctx, egui::Modifiers::COMMAND, egui::Key::S);
+        let close = consume_shortcut(ctx, egui::Modifiers::COMMAND, egui::Key::W);
+        let redo_shift = consume_shortcut(ctx, COMMAND_SHIFT, egui::Key::Z);
+        let undo = consume_shortcut(ctx, egui::Modifiers::COMMAND, egui::Key::Z);
+        let redo_y = consume_shortcut(ctx, egui::Modifiers::COMMAND, egui::Key::Y);
         let edit_commands_ready = !self.has_edit_interaction();
         if open && edit_commands_ready {
             self.guard_or_execute(GuardAction::OpenDialog);
@@ -1347,7 +1331,7 @@ impl VoxelInkApp {
                             self.busy.is_empty() && edit_commands_ready,
                             egui::Button::new("Open…"),
                         )
-                        .on_hover_text("Open volume (Ctrl+O)")
+                        .on_hover_text(format!("Open volume ({CMD_KEY}+O)"))
                         .clicked()
                     {
                         self.guard_or_execute(GuardAction::OpenDialog);
@@ -1356,21 +1340,21 @@ impl VoxelInkApp {
                     let ready = has_document && self.busy.is_empty() && edit_commands_ready;
                     if ui
                         .add_enabled(ready, egui::Button::new("Save"))
-                        .on_hover_text("Save (Ctrl+S)")
+                        .on_hover_text(format!("Save ({CMD_KEY}+S)"))
                         .clicked()
                     {
                         self.request_overwrite(None);
                     }
                     if ui
                         .add_enabled(ready, egui::Button::new("Save As…"))
-                        .on_hover_text("Save As (Ctrl+Shift+S)")
+                        .on_hover_text(format!("Save As ({CMD_KEY}+Shift+S)"))
                         .clicked()
                     {
                         self.open_save_dialog(DialogPurpose::SaveAs);
                     }
                     if ui
                         .add_enabled(ready, egui::Button::new("Close"))
-                        .on_hover_text("Close volume (Ctrl+W)")
+                        .on_hover_text(format!("Close volume ({CMD_KEY}+W)"))
                         .clicked()
                     {
                         self.guard_or_execute(GuardAction::CloseDocument);
@@ -1388,7 +1372,7 @@ impl VoxelInkApp {
                         .is_some_and(|summary| summary.can_redo);
                     if ui
                         .add_enabled(ready && can_undo, egui::Button::new("Undo"))
-                        .on_hover_text("Undo (Ctrl+Z)")
+                        .on_hover_text(format!("Undo ({CMD_KEY}+Z)"))
                         .clicked()
                     {
                         self.clear_brush_preview();
@@ -1396,7 +1380,7 @@ impl VoxelInkApp {
                     }
                     if ui
                         .add_enabled(ready && can_redo, egui::Button::new("Redo"))
-                        .on_hover_text("Redo (Ctrl+Shift+Z or Ctrl+Y)")
+                        .on_hover_text(format!("Redo ({CMD_KEY}+Shift+Z or {CMD_KEY}+Y)"))
                         .clicked()
                     {
                         self.clear_brush_preview();
@@ -2663,7 +2647,7 @@ impl VoxelInkApp {
             && self.stroke.is_none()
             && self.bridge_commit.is_none()
         {
-            let control = ui.input(|input| input.modifiers.ctrl);
+            let control = ui.input(|input| input.modifiers.command || input.modifiers.ctrl);
             if control {
                 let zoom_delta = ui.input(|input| input.zoom_delta());
                 if (zoom_delta - 1.0).abs() > f32::EPSILON
@@ -2702,16 +2686,12 @@ impl VoxelInkApp {
                 height,
             );
         }
-        paint_interaction_hint(
-            ui.painter(),
-            content,
-            if content.width() < 400.0 {
-                "Wheel slice · Ctrl+wheel zoom · Drag move"
-            } else {
-                "Wheel: slice · Ctrl+wheel: zoom · Middle/right drag: move"
-            },
-            self.forced_colors,
-        );
+        let slice_hint = if content.width() < 400.0 {
+            format!("Wheel slice · {CMD_KEY}+wheel zoom · Drag move")
+        } else {
+            format!("Wheel: slice · {CMD_KEY}+wheel: zoom · Middle/right drag: move")
+        };
+        paint_interaction_hint(ui.painter(), content, &slice_hint, self.forced_colors);
         let displayed_cursor = self.summary.as_ref().map(|summary| {
             let mut cursor = summary.cursor;
             cursor[axis.normal_axis()] = coordinate;
@@ -4068,14 +4048,15 @@ impl VoxelInkApp {
         self.release_fly_cursor(&ctx);
         let (sender, receiver) = bounded(1);
         let repaint = self.egui_ctx.clone();
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Open volume")
+            .add_filter("Supported volumes", &["nii", "gz", "binvox", "vox"])
+            .add_filter("NIfTI", &["nii", "gz"])
+            .add_filter("BINVOX", &["binvox"])
+            .add_filter("MagicaVoxel", &["vox"])
+            .pick_file();
         std::thread::spawn(move || {
-            let result = rfd::FileDialog::new()
-                .set_title("Open volume")
-                .add_filter("Supported volumes", &["nii", "gz", "binvox", "vox"])
-                .add_filter("NIfTI", &["nii", "gz"])
-                .add_filter("BINVOX", &["binvox"])
-                .add_filter("MagicaVoxel", &["vox"])
-                .pick_file();
+            let result = pollster::block_on(dialog).map(|file| file.path().to_path_buf());
             let _ = sender.send(result);
             repaint.request_repaint();
         });
@@ -4094,20 +4075,22 @@ impl VoxelInkApp {
         let summary = self.summary.as_ref().expect("checked above").clone();
         let (sender, receiver) = bounded(1);
         let repaint = self.egui_ctx.clone();
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title(match purpose {
+                DialogPurpose::SaveAs => "Save volume as",
+                DialogPurpose::SaveCopy => "Save a copy",
+                DialogPurpose::Open => "Open volume",
+            })
+            .set_file_name(suggested_save_name(&summary, purpose));
+        dialog = match summary.source_variant.family() {
+            FormatFamily::Nifti => dialog.add_filter("NIfTI", &["nii", "gz"]),
+            FormatFamily::Binvox => dialog.add_filter("BINVOX", &["binvox"]),
+            FormatFamily::Vox => dialog.add_filter("MagicaVoxel", &["vox"]),
+        };
+        let future = dialog.save_file();
         std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new()
-                .set_title(match purpose {
-                    DialogPurpose::SaveAs => "Save volume as",
-                    DialogPurpose::SaveCopy => "Save a copy",
-                    DialogPurpose::Open => "Open volume",
-                })
-                .set_file_name(suggested_save_name(&summary, purpose));
-            dialog = match summary.source_variant.family() {
-                FormatFamily::Nifti => dialog.add_filter("NIfTI", &["nii", "gz"]),
-                FormatFamily::Binvox => dialog.add_filter("BINVOX", &["binvox"]),
-                FormatFamily::Vox => dialog.add_filter("MagicaVoxel", &["vox"]),
-            };
-            let _ = sender.send(dialog.save_file());
+            let result = pollster::block_on(future).map(|file| file.path().to_path_buf());
+            let _ = sender.send(result);
             repaint.request_repaint();
         });
         self.dialog = Some((purpose, receiver));

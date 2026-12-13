@@ -210,6 +210,7 @@ pub fn save_document(
     temporary
         .persist(&final_path)
         .map_err(|error| AppError::io(&final_path, error.error))?;
+    #[cfg(unix)]
     File::open(&canonical_parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| AppError::io(&canonical_parent, source))?;

@@ -1,9 +1,7 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
-#[cfg(not(target_os = "linux"))]
-compile_error!("VoxelInk is intentionally supported only on Linux");
-
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 use voxel_ink::{
     VoxelInkApp,
@@ -12,7 +10,7 @@ use voxel_ink::{
 
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/voxel-ink.png");
 
-fn main() -> eframe::Result {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -22,13 +20,37 @@ fn main() -> eframe::Result {
         .compact()
         .init();
 
-    let initial_path = parse_arguments();
+    let initial_path = match parse_arguments() {
+        Ok(path) => path,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(initial_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("VoxelInk could not start: {error}");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("VoxelInk could not start")
+                .set_description(format!(
+                    "{error}\n\nVoxelInk needs a graphics driver with Vulkan, Metal, DirectX 12 \
+                     or OpenGL ES 3."
+                ))
+                .show();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(initial_path: Option<PathBuf>) -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(LOGO_BYTES)
         .expect("the embedded VoxelInk logo must be valid");
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    setup.instance_descriptor.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    setup.instance_descriptor.backends = platform_backends();
     setup.power_preference = wgpu::PowerPreference::HighPerformance;
-    setup.native_adapter_selector = Some(Arc::new(select_linux_adapter));
+    setup.native_adapter_selector = Some(Arc::new(select_adapter));
     setup.device_descriptor = Arc::new(|adapter| {
         let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
             if leak_compute_supported(adapter) {
@@ -51,7 +73,7 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("VoxelInk")
-            .with_app_id("app.voxelink.editor")
+            .with_app_id("voxel-ink")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 620.0])
             .with_icon(icon),
@@ -74,7 +96,7 @@ fn main() -> eframe::Result {
     )
 }
 
-fn parse_arguments() -> Option<PathBuf> {
+fn parse_arguments() -> std::result::Result<Option<PathBuf>, String> {
     let mut arguments = std::env::args_os();
     let executable = arguments.next();
     let path = arguments.next();
@@ -84,13 +106,65 @@ fn parse_arguments() -> Option<PathBuf> {
             .and_then(|argument| std::path::Path::new(argument).file_name())
             .and_then(|name| name.to_str())
             .unwrap_or("voxel-ink");
-        eprintln!("usage: {executable} [FILE]");
-        std::process::exit(2);
+        return Err(format!("usage: {executable} [FILE]"));
     }
-    path.map(PathBuf::from)
+    Ok(path.map(PathBuf::from))
 }
 
-fn select_linux_adapter(
+fn platform_backends() -> wgpu::Backends {
+    #[cfg(target_os = "linux")]
+    {
+        wgpu::Backends::VULKAN | wgpu::Backends::GL
+    }
+    #[cfg(windows)]
+    {
+        wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+    }
+    #[cfg(target_os = "macos")]
+    {
+        wgpu::Backends::METAL
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        wgpu::Backends::PRIMARY
+    }
+}
+
+fn backend_priority(backend: wgpu::Backend) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        match backend {
+            wgpu::Backend::Vulkan => 0,
+            wgpu::Backend::Gl => 1,
+            _ => 2,
+        }
+    }
+    #[cfg(windows)]
+    {
+        match backend {
+            wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Vulkan => 1,
+            _ => 2,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match backend {
+            wgpu::Backend::Metal => 0,
+            _ => 1,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        match backend {
+            wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 => 0,
+            wgpu::Backend::Gl => 1,
+            _ => 2,
+        }
+    }
+}
+
+fn select_adapter(
     adapters: &[wgpu::Adapter],
     surface: Option<&wgpu::Surface<'_>>,
 ) -> std::result::Result<wgpu::Adapter, String> {
@@ -99,11 +173,7 @@ fn select_linux_adapter(
         .filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
         .min_by_key(|adapter| {
             let info = adapter.get_info();
-            let backend = match info.backend {
-                wgpu::Backend::Vulkan => 0,
-                wgpu::Backend::Gl => 1,
-                _ => 2,
-            };
+            let backend = backend_priority(info.backend);
             let device = match info.device_type {
                 wgpu::DeviceType::DiscreteGpu => 0,
                 wgpu::DeviceType::IntegratedGpu => 1,
@@ -114,23 +184,26 @@ fn select_linux_adapter(
             (backend, device)
         })
         .cloned()
-        .ok_or_else(|| "no Vulkan or OpenGL ES adapter can present to this display".to_owned())
+        .ok_or_else(|| {
+            "no compatible Vulkan, Metal, DirectX 12, or OpenGL ES adapter can present to this display"
+                .to_owned()
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use voxel_ink::renderer::MSAA_SAMPLES;
 
+    use super::backend_priority;
+
     #[test]
-    fn backend_priority_is_vulkan_then_gles() {
-        fn priority(backend: wgpu::Backend) -> u8 {
-            match backend {
-                wgpu::Backend::Vulkan => 0,
-                wgpu::Backend::Gl => 1,
-                _ => 2,
-            }
-        }
-        assert!(priority(wgpu::Backend::Vulkan) < priority(wgpu::Backend::Gl));
+    fn backend_priority_prefers_the_native_platform_api() {
+        #[cfg(target_os = "linux")]
+        assert!(backend_priority(wgpu::Backend::Vulkan) < backend_priority(wgpu::Backend::Gl));
+        #[cfg(windows)]
+        assert!(backend_priority(wgpu::Backend::Dx12) < backend_priority(wgpu::Backend::Vulkan));
+        #[cfg(target_os = "macos")]
+        assert!(backend_priority(wgpu::Backend::Metal) < backend_priority(wgpu::Backend::Gl));
     }
 
     #[test]

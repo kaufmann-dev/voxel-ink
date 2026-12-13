@@ -2,17 +2,18 @@
 
 ## Platform and toolchain
 
-VoxelInk is intentionally Linux-only. It supports Wayland and X11 through WGPU, preferring Vulkan and falling back to OpenGL ES. Rust 1.96.0, `rustfmt`, and `clippy` are pinned in `rust-toolchain.toml`; keep `Cargo.lock` committed and use `--locked` for reproducible commands. The crate forbids unsafe Rust.
+VoxelInk targets Windows (x64), macOS (Apple Silicon and Intel, macOS 11+), and Linux (Wayland and X11) through `eframe`/`wgpu`: Vulkan with OpenGL ES fallback on Linux, DirectX 12 with Vulkan fallback on Windows, and Metal on macOS. Rust 1.96.0, `rustfmt`, and `clippy` are pinned in `rust-toolchain.toml`; keep `Cargo.lock` committed and use `--locked` for reproducible commands. The crate forbids unsafe Rust.
 
 ## Code map
 
-- `src/app.rs`: egui application state, panes, shortcuts, dialogs, Orbit/Fly interaction, and edit previews.
+- `src/app.rs`: egui application state, panes, shortcuts, async native file dialogs (`rfd::AsyncFileDialog` created on the UI thread), Orbit/Fly interaction, and edit previews.
 - `src/renderer.rs`: WGPU resources, shaders, camera state, volume rendering, and affine-aware scene rays.
 - `src/engine.rs`: background commands/events, strokes, history coordination, and incremental remeshing.
 - `src/volume.rs`: document geometry, slices, voxel storage, undo/redo, and cavity filling.
 - `src/brush.rs`: picking, rays, brush footprints, and bridge geometry.
 - `src/mesh.rs`: chunk management and greedy mesh generation.
-- `src/io.rs` and `src/codecs/`: guarded saves and the NIfTI, BINVOX, and MagicaVoxel codecs.
+- `src/io.rs` and `src/codecs/`: cross-platform guarded saves and the NIfTI, BINVOX, and MagicaVoxel codecs.
+- `build.rs`: embeds `assets/voxel-ink.ico` and Windows version resources via `winresource`.
 - `tests/`: integration coverage grouped by UI, engine semantics, picking, geometry, persistence, document behavior, and performance.
 
 Preserve NIfTI affine geometry through rendering, picking, editing, and saving. Keep UI work on the application side and long-running document operations in the engine command/event pipeline. Reuse existing stroke, history, highlight, and incremental-remesh paths instead of creating parallel edit behavior. Format families are deliberately not converted during Save As.
@@ -31,26 +32,24 @@ Run the smallest relevant targeted test while iterating, then use the CI-equival
 
 ```sh
 cargo fmt --check
-cargo check --locked --all-targets --all-features
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-UI tests live in `tests/ui_kittest.rs`. Renderer validation includes a headless Vulkan path; CI runs it with Mesa Lavapipe and `VOXEL_INK_REQUIRE_SOFTWARE_VULKAN=1`. Repeatable CPU microbenchmarks live in `benches/hot_paths.rs` and run with `cargo bench --locked --bench hot_paths -- --noplot`. Performance acceptance tests are opt-in through `VOXEL_INK_RUN_ACCEPTANCE=1`, with an optional local dataset selected by `VOXEL_INK_CRANIOFACIAL_NIFTI`.
+UI tests live in `tests/ui_kittest.rs`. Renderer validation includes a headless Vulkan path; Linux CI runs it with Mesa Lavapipe and `VOXEL_INK_REQUIRE_SOFTWARE_VULKAN=1`. Repeatable CPU microbenchmarks live in `benches/hot_paths.rs` and run with `cargo bench --locked --bench hot_paths -- --noplot`. Performance acceptance tests are opt-in through `VOXEL_INK_RUN_ACCEPTANCE=1`, with an optional local dataset selected by `VOXEL_INK_CRANIOFACIAL_NIFTI`.
 
-Run `shellcheck` for changed packaging scripts. Validate changed desktop metadata with `desktop-file-validate`, AppStream metadata with `appstreamcli validate --no-net`, and XML with `xmllint --noout`.
+Validate changed Linux desktop/MIME metadata with `desktop-file-validate packaging/voxel-ink.desktop` and `xmllint --noout packaging/voxel-ink-mime.xml`.
 
-## Packaging
+## Packaging and releases
 
-Build `target/release/voxel-ink` before invoking packaging scripts. AppImage inputs live under `packaging/appimage/`; Fedora RPM inputs live under `packaging/rpm/` and are built with Podman. Keep the application ID `app.voxelink.editor` consistent across the desktop entry, MIME definition, metainfo, icon, and native window.
+Installers are built in `.github/workflows/ci.yml` via `cargo-packager` (Windows NSIS `.exe`, macOS universal `.dmg`, Linux `.deb` and `.AppImage`) and `cargo-generate-rpm` (Fedora/RHEL `.rpm`) from metadata in `Cargo.toml`. Keep the application ID `voxel-ink` consistent across `src/main.rs` and `packaging/voxel-ink.desktop`, and keep custom Linux MIME definitions in `packaging/voxel-ink-mime.xml`. Regenerate `packaging/third-party-licenses.txt` with `cargo about generate -c packaging/about.toml packaging/about.hbs -o packaging/third-party-licenses.txt` whenever dependencies change.
 
-## Releases
-
-Set the same version in `Cargo.toml`, `packaging/rpm/voxel-ink.spec` (with a `%changelog` entry), and the first `<release>` of `packaging/linux/app.voxelink.editor.metainfo.xml`; CI enforces that they match each other and the tag. Once the commit is on `main`, tag and push it only when the user asks to release:
+To release, set `version` in `Cargo.toml`, commit on `main`, and push a matching tag only when the user asks to release:
 
 ```sh
 git tag v<version>
 git push origin v<version>
 ```
 
-The Linux workflow then builds and publishes the RPM and AppImage under the stable asset names linked in `README.md`.
+The CI workflow then builds and publishes all installers under the stable asset names linked in `README.md`.

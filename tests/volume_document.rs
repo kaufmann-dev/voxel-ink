@@ -1,6 +1,6 @@
 mod common;
 
-use std::{path::PathBuf, time::SystemTime};
+use std::time::SystemTime;
 
 use voxel_ink::{
     VolumeDocument,
@@ -117,7 +117,7 @@ fn normalized_import_starts_dirty_and_mark_saved_clears_normalization() {
     assert!(document.summary().normalized_non_binary);
 
     let ignored_identity = SourceIdentity {
-        canonical_path: PathBuf::from("/tmp/a-copy.binvox"),
+        canonical_path: std::env::temp_dir().join("a-copy.binvox"),
         size: 99,
         modified: SystemTime::now(),
         sha256: [7; 32],

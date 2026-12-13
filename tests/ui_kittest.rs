@@ -1328,7 +1328,7 @@ fn fly_capture_is_first_click_safe_edits_with_erase_and_suppresses_shortcuts() {
     wait_for_label(&mut harness, "modified");
     let erased_occupied = current_occupied_count(&harness).unwrap();
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Z);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.step();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1350,7 +1350,7 @@ fn fly_capture_is_first_click_safe_edits_with_erase_and_suppresses_shortcuts() {
         "undo must not release Fly capture"
     );
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Y);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
     harness.step();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1366,7 +1366,7 @@ fn fly_capture_is_first_click_safe_edits_with_erase_and_suppresses_shortcuts() {
         harness.step();
     }
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::W);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.step();
     assert!(
         harness.query_by_label("Save changes?").is_none(),
@@ -1995,7 +1995,7 @@ fn dirty_close_prompt_is_non_destructive_until_discard_is_chosen() {
     wait_for_label(&mut harness, "4 occupied");
     wait_for_label(&mut harness, "modified");
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::W);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.step();
     assert!(harness.query_by_label("Save changes?").is_some());
     for label in ["Save", "Discard", "Cancel"] {
@@ -2012,7 +2012,7 @@ fn dirty_close_prompt_is_non_destructive_until_discard_is_chosen() {
     wait_for_label_absence(&mut harness, "Save changes?");
     assert!(harness.query_by_label_contains("4 occupied").is_some());
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::W);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.step();
     harness.get_by_label("Discard").click();
     harness.step();
@@ -2034,7 +2034,7 @@ fn raw_pane_clicks_cannot_edit_behind_a_modal_prompt() {
     harness.step();
     wait_for_label(&mut harness, "13 occupied");
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::W);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.step();
     assert!(harness.query_by_label("Save changes?").is_some());
     let rect = harness
@@ -2151,7 +2151,7 @@ fn changed_source_surfaces_error_then_refuses_overwrite() {
     wait_for_label(&mut harness, "modified");
     fs::write(&path, b"externally replaced").unwrap();
 
-    harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::S);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
     harness.step();
     wait_for_label(&mut harness, "VoxelInk could not complete the operation");
     assert!(

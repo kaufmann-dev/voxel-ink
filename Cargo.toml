@@ -1,10 +1,12 @@
 [package]
 name = "voxel-ink"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 description = "Native local-only volumetric voxel editor"
+repository = "https://github.com/kaufmann-dev/voxel-ink"
+authors = ["David Kaufmann"]
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -14,6 +16,7 @@ egui = { version = "=0.35.0", default-features = false }
 egui-wgpu = { version = "=0.35.0", default-features = false }
 flate2 = "1.1"
 glam = { version = "0.32", features = ["bytemuck"] }
+pollster = "0.4"
 rayon = "1.11"
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
 sha2 = "0.10.9"
@@ -21,12 +24,23 @@ tempfile = "3.27"
 thiserror = "2.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
-wgpu = { version = "=29.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "gles"] }
+wgpu = { version = "=29.0.1", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "=29.0.1", default-features = false, features = ["vulkan", "gles"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "=29.0.1", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=29.0.1", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 egui_kittest = { version = "=0.35.0", default-features = false, features = ["eframe"] }
-pollster = "0.4"
 
 [[bench]]
 name = "storage"
@@ -39,6 +53,64 @@ harness = false
 [profile.release]
 codegen-units = 1
 lto = "thin"
+strip = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# Windows, macOS, Debian and AppImage packages: `cargo packager --release`
+[package.metadata.packager]
+product-name = "VoxelInk"
+identifier = "dev.kaufmann.voxel-ink"
+publisher = "David Kaufmann"
+category = "Medical"
+copyright = "David Kaufmann"
+icons = ["assets/voxel-ink.png", "assets/voxel-ink.ico", "assets/voxel-ink.icns"]
+out-dir = "dist"
+resources = [
+    { src = "packaging/third-party-licenses.txt", target = "third-party-licenses.txt" },
+]
+
+[package.metadata.packager.macos]
+# "-" signs without a certificate, which Apple Silicon requires at least.
+signing-identity = "-"
+minimum-system-version = "11.0"
+
+[package.metadata.packager.deb]
+package-name = "voxel-ink"
+section = "science"
+desktop-template = "packaging/voxel-ink.desktop"
+# The window libraries are loaded at run time, so they are not found automatically.
+depends = [
+    "libc6", "libgcc-s1", "libegl1", "libvulkan1", "libwayland-client0", "libx11-6", "libx11-xcb1",
+    "libxcursor1", "libxi6", "libxkbcommon0", "libxkbcommon-x11-0", "libxrandr2",
+]
+
+[package.metadata.packager.deb.files]
+"packaging/voxel-ink-mime.xml" = "/usr/share/mime/packages/voxel-ink.xml"
+
+[package.metadata.packager.appimage]
+libs = ["libxkbcommon-x11.so.0", "libxkbcommon.so.0"]
+
+# Fedora and RHEL package: `cargo generate-rpm`
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/voxel-ink", dest = "/usr/bin/voxel-ink", mode = "755" },
+    { source = "packaging/voxel-ink.desktop", dest = "/usr/share/applications/voxel-ink.desktop", mode = "644" },
+    { source = "packaging/voxel-ink-mime.xml", dest = "/usr/share/mime/packages/voxel-ink.xml", mode = "644" },
+    { source = "assets/voxel-ink.png", dest = "/usr/share/icons/hicolor/512x512/apps/voxel-ink.png", mode = "644" },
+    { source = "packaging/third-party-licenses.txt", dest = "/usr/share/doc/voxel-ink/third-party-licenses.txt", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+libwayland-client = "*"
+libX11 = "*"
+libX11-xcb = "*"
+libXcursor = "*"
+libXi = "*"
+libXrandr = "*"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libglvnd-egl = "*"
+libglvnd-gles = "*"
+vulkan-loader = "*"

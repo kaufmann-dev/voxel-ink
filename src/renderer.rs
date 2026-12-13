@@ -3426,7 +3426,7 @@ mod tests {
         codecs::{BinvoxMetadata, CodecSaveState, SourceVariant},
         volume::{SourceIdentity, SpatialUnits, VolumeDocument, VolumeGeometry},
     };
-    use std::{path::PathBuf, time::SystemTime};
+    use std::time::SystemTime;
 
     fn reset_bridge(
         bridge: &SceneBridge,
@@ -3472,7 +3472,7 @@ mod tests {
             .unwrap(),
             occupancy,
             SourceIdentity {
-                canonical_path: PathBuf::from("/tmp/renderer-collision.binvox"),
+                canonical_path: std::env::temp_dir().join("renderer-collision.binvox"),
                 size: 0,
                 modified: SystemTime::UNIX_EPOCH,
                 sha256: [0; 32],

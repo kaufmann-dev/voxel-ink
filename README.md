@@ -1,39 +1,60 @@
 # VoxelInk
 
 [Install](#install) · [Formats](#formats) · [Tools](#tools) · [Shortcuts](#shortcuts) ·
-[3D View](#3d-view) · [Leak Light](#leak-light) · [Build from Source](#build-from-source)
+[3D View](#3d-view) · [Leak Light](#leak-light) · [Development](#development)
 
 <p align="center">
   <img src="assets/voxel-ink.png" alt="VoxelInk logo" width="180">
 </p>
 
-A Linux editor for repairing binary voxel volumes, such as 3D masks. Inspect the volume in axial,
-coronal, sagittal, and 3D views, paint or erase voxels, bridge gaps, and fill cavities. Everything
-stays on your computer.
+A native editor for Windows, macOS, and Linux for repairing binary voxel volumes, such as 3D masks.
+Inspect the volume in axial, coronal, sagittal, and 3D views, paint or erase voxels, bridge gaps,
+and fill cavities. Everything stays on your computer.
 
 ## Install
 
-**Fedora** (x86_64; run again to update):
+The installers are not signed with a paid certificate, so Windows and macOS warn about files
+downloaded with a browser. Downloading them with the commands below avoids that warning.
 
-```sh
-sudo dnf install https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink.x86_64.rpm
+**Windows** (PowerShell):
+
+```powershell
+curl.exe -fLO https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink-windows-x64-setup.exe
+.\voxel-ink-windows-x64-setup.exe
 ```
 
-**Other Linux distributions** (x86_64 AppImage):
+**macOS** 11 or newer, Apple Silicon and Intel (then drag VoxelInk into Applications):
 
 ```sh
-curl -fLO https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink-x86_64.AppImage
-chmod +x voxel-ink-x86_64.AppImage
-./voxel-ink-x86_64.AppImage
+curl -fLO https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink-macos-universal.dmg
+open voxel-ink-macos-universal.dmg
 ```
 
-Open VoxelInk from the application launcher, or open a file directly:
+**Fedora:**
+
+```sh
+sudo dnf install https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink-linux-x86_64.rpm
+```
+
+**Debian and Ubuntu:**
+
+```sh
+curl -fLO https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink-linux-amd64.deb
+sudo apt install ./voxel-ink-linux-amd64.deb
+```
+
+**Other Linux:** download [`voxel-ink-linux-x86_64.AppImage`][appimage], run `chmod +x` on it, and start it.
+
+If you used a browser and see the warning:
+
+- **Windows:** choose **More info**, then **Run anyway**.
+- **macOS:** open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
+
+Open VoxelInk from your application launcher, or open a file directly:
 
 ```sh
 voxel-ink /path/to/mask.nii.gz
 ```
-
-To uninstall, run `sudo dnf remove voxel-ink` or delete the AppImage.
 
 ## Formats
 
@@ -62,19 +83,22 @@ smaller brush.
 
 ## Shortcuts
 
-| Action                   | Keys                                  |
-| ------------------------ | ------------------------------------- |
-| Open, save, save as      | `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`    |
-| Undo, redo               | `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y`  |
-| Brush size               | `-` and `+`                           |
-| Round or square brush    | `R` or `Q`                            |
-| One slice or 3D brush    | `1` or `3`                            |
-| Voxel or millimetre size | `U`                                   |
-| Voxel outlines           | `V`                                   |
-| Leak light               | `C`                                   |
-| Change slice             | Wheel, or arrow keys and Page Up/Down |
-| Zoom, pan a slice        | `Ctrl`+wheel, drag                    |
-| Apply Paint or Erase     | Click or drag, or Space or Enter      |
+Use `Cmd` on macOS and `Ctrl` on Windows and Linux for menu shortcuts and slice zoom.
+
+| Action                   | Keys                                             |
+| ------------------------ | ------------------------------------------------ |
+| Open, save, save as      | `Ctrl/Cmd+O`, `Ctrl/Cmd+S`, `Ctrl/Cmd+Shift+S`   |
+| Undo, redo               | `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` or `Ctrl/Cmd+Y` |
+| Close volume             | `Ctrl/Cmd+W`                                     |
+| Brush size               | `-` and `+`                                      |
+| Round or square brush    | `R` or `Q`                                       |
+| One slice or 3D brush    | `1` or `3`                                       |
+| Voxel or millimetre size | `U`                                              |
+| Voxel outlines           | `V`                                              |
+| Leak light               | `C`                                              |
+| Change slice             | Wheel, or arrow keys and Page Up/Down            |
+| Zoom, pan a slice        | `Ctrl/Cmd`+wheel, drag                           |
+| Apply Paint or Erase     | Click or drag, or Space or Enter                 |
 
 ## 3D View
 
@@ -92,25 +116,16 @@ Shows where light from outside gets into the volume, which helps you find gaps. 
 closest to the outside, then orange, crimson, and purple; black is sealed or too far away. Natural
 openings light up too, so you decide what to close. It only changes the view, never the file.
 
-## Build from Source
+## Development
 
-Installs to `~/.local` without `sudo`. On Fedora:
+VoxelInk is written entirely in Rust. [rustup](https://rustup.rs) installs Rust 1.96.0 from
+`rust-toolchain.toml` automatically.
 
 ```sh
-sudo dnf install \
-  dbus-devel desktop-file-utils gcc gcc-c++ git-core \
-  gtk-update-icon-cache libX11-devel libXcursor-devel libXi-devel \
-  libXrandr-devel libxkbcommon-devel make mesa-libGL-devel \
-  pkgconf-pkg-config rustup shared-mime-info vulkan-loader-devel \
-  wayland-devel
-rustup-init -y --profile minimal --default-toolchain 1.96.0   # then open a new terminal
-
-git clone https://github.com/kaufmann-dev/voxel-ink.git
-cd voxel-ink
-./install               # run again after git pull to update
-./install --uninstall   # remove
+cargo run --release -- /path/to/mask.nii.gz
+cargo test
 ```
 
-Put `~/.local/bin` first in your `PATH` so this copy is used instead of the RPM.
-
 Checks, architecture, and releases are in [AGENTS.md](AGENTS.md).
+
+[appimage]: https://github.com/kaufmann-dev/voxel-ink/releases/latest/download/voxel-ink-linux-x86_64.AppImage
