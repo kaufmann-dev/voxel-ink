@@ -24,10 +24,10 @@ fn toolbar_exposes_names_disabled_state_focus_order_and_tool_state() {
 
     assert_eq!(
         harness
-            .get_by_role_and_label(Role::Image, "VoxelInk teal and yellow logo")
+            .get_by_role_and_label(Role::Image, "VoxelInk logo")
             .accesskit_node()
             .label(),
-        Some("VoxelInk teal and yellow logo".to_owned())
+        Some("VoxelInk logo".to_owned())
     );
     assert!(!harness.get_by_label("Open…").accesskit_node().is_disabled());
     for label in ["Save", "Save As…", "Close", "Undo", "Redo"] {

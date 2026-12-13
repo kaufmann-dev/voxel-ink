@@ -1319,7 +1319,7 @@ impl VoxelInkApp {
                     ui.add(
                         egui::Image::new(&self.logo)
                             .fit_to_exact_size(Vec2::splat(28.0))
-                            .alt_text("VoxelInk teal and yellow logo"),
+                            .alt_text("VoxelInk logo"),
                     );
                     ui.label(egui::RichText::new("VoxelInk").size(18.0).strong());
                     ui.add_space(4.0);

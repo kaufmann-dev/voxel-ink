@@ -3,10 +3,6 @@
 [Install](#install) · [Formats](#formats) · [Tools](#tools) · [Shortcuts](#shortcuts) ·
 [3D View](#3d-view) · [Leak Light](#leak-light) · [Development](#development)
 
-<p align="center">
-  <img src="assets/voxel-ink.png" alt="VoxelInk logo" width="180">
-</p>
-
 A native editor for Windows, macOS, and Linux for repairing binary voxel volumes, such as 3D masks.
 Inspect the volume in axial, coronal, sagittal, and 3D views, paint or erase voxels, bridge gaps,
 and fill cavities. Everything stays on your computer.
