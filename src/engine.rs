@@ -1780,7 +1780,7 @@ impl EngineState {
             self.emit_edit_finished(edit_id, EditOutcome::Completed);
             return;
         }
-        let invalidated = stroke.affected_chunks.into_iter().collect();
+        let invalidated: Vec<ChunkCoord> = stroke.affected_chunks.into_iter().collect();
         for &chunk in &invalidated {
             self.mesh_budget.release_reservation(chunk);
         }

@@ -1994,6 +1994,7 @@ fn dirty_close_prompt_is_non_destructive_until_discard_is_chosen() {
     harness.step();
     wait_for_label(&mut harness, "4 occupied");
     wait_for_label(&mut harness, "modified");
+    wait_for_enabled(&mut harness, "Save");
 
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.step();
@@ -2033,6 +2034,7 @@ fn raw_pane_clicks_cannot_edit_behind_a_modal_prompt() {
     harness.key_press(egui::Key::Space);
     harness.step();
     wait_for_label(&mut harness, "13 occupied");
+    wait_for_enabled(&mut harness, "Save");
 
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
     harness.step();
@@ -2149,6 +2151,7 @@ fn changed_source_surfaces_error_then_refuses_overwrite() {
     harness.step();
     wait_for_label(&mut harness, "1 occupied");
     wait_for_label(&mut harness, "modified");
+    wait_for_enabled(&mut harness, "Save");
     fs::write(&path, b"externally replaced").unwrap();
 
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
@@ -2259,6 +2262,24 @@ fn app_harness_with_size(
 
 fn wait_for_label(harness: &mut Harness<'_, VoxelInkApp>, text: &str) {
     wait_for_label_with_timeout(harness, text, Duration::from_secs(3));
+}
+
+fn wait_for_enabled(harness: &mut Harness<'_, VoxelInkApp>, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if harness
+            .query_by_label(label)
+            .is_some_and(|node| !node.accesskit_node().is_disabled())
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for control {label:?} to become enabled"
+        );
+        thread::sleep(Duration::from_millis(2));
+        harness.step();
+    }
 }
 
 fn wait_for_label_with_timeout(
