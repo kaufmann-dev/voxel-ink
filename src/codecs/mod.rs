@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use crate::{
     Result,
     cancel::CancellationToken,
+    labels::LabelDescriptor,
     volume::{VolumeGeometry, VolumeView},
 };
 
@@ -100,6 +101,7 @@ pub struct BinvoxMetadata {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VoxMetadata {
     pub dimensions: [u32; 3],
+    pub palette: Option<Box<[[u8; 4]; 256]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +129,7 @@ pub struct DecodedVolume {
     pub save_state: CodecSaveState,
     pub source_variant: SourceVariant,
     pub normalized_non_binary: bool,
+    pub labels: Vec<LabelDescriptor>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -8,6 +8,7 @@ use crate::{
         NiftiExtension, NiftiMetadata, NiftiVersion, SourceVariant, VolumeCodec,
     },
     error::{MAX_INPUT_BYTES, checked_voxel_count},
+    labels::parse_caret_label_table,
     volume::{SpatialUnits, VolumeGeometry, VolumeView},
 };
 
@@ -90,6 +91,44 @@ impl ScalarType {
             Self::Uint16 | Self::Int16 => 2,
             Self::Uint32 | Self::Int32 | Self::Float32 => 4,
             Self::Uint64 | Self::Int64 | Self::Float64 => 8,
+        }
+    }
+
+    const fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::Uint8
+                | Self::Int8
+                | Self::Uint16
+                | Self::Int16
+                | Self::Uint32
+                | Self::Int32
+                | Self::Uint64
+                | Self::Int64
+        )
+    }
+
+    fn read_exact_u8_label(self, bytes: &[u8], endian: Endian) -> Option<u8> {
+        match self {
+            Self::Uint8 => Some(bytes[0]),
+            Self::Int8 => u8::try_from(i8::from_ne_bytes([bytes[0]])).ok(),
+            Self::Uint16 => u8::try_from(endian.read_u16(bytes, 0)).ok(),
+            Self::Int16 => u8::try_from(endian.read_i16(bytes, 0)).ok(),
+            Self::Uint32 => u8::try_from(endian.read_u32(bytes, 0)).ok(),
+            Self::Int32 => u8::try_from(endian.read_i32(bytes, 0)).ok(),
+            Self::Uint64 => u8::try_from(endian.read_u64(bytes, 0)).ok(),
+            Self::Int64 => u8::try_from(endian.read_i64(bytes, 0)).ok(),
+            Self::Float32 | Self::Float64 => None,
+        }
+    }
+
+    fn read_integer_nonzero(self, bytes: &[u8], endian: Endian) -> bool {
+        match self {
+            Self::Uint8 | Self::Int8 => bytes[0] != 0,
+            Self::Uint16 | Self::Int16 => endian.read_u16(bytes, 0) != 0,
+            Self::Uint32 | Self::Int32 => endian.read_u32(bytes, 0) != 0,
+            Self::Uint64 | Self::Int64 => endian.read_u64(bytes, 0) != 0,
+            Self::Float32 | Self::Float64 => self.read_as_f64(bytes, endian) != 0.0,
         }
     }
 
@@ -193,6 +232,16 @@ impl VolumeCodec for NiftiCodec {
             decode_payload(reader, &mut consumed, voxel_count, &parsed, cancel)?;
         drain_to_eof(reader, &mut consumed, cancel)?;
 
+        let labels = if normalized_non_binary {
+            Vec::new()
+        } else {
+            parsed
+                .metadata
+                .extensions
+                .iter()
+                .find_map(|extension| parse_caret_label_table(&extension.payload))
+                .unwrap_or_default()
+        };
         let geometry = geometry_from_metadata(parsed.dimensions, &parsed.metadata)?;
         Ok(DecodedVolume {
             occupancy,
@@ -203,6 +252,7 @@ impl VolumeCodec for NiftiCodec {
                 compression,
             },
             normalized_non_binary,
+            labels,
         })
     }
 
@@ -239,7 +289,9 @@ impl VolumeCodec for NiftiCodec {
                 volume.occupancy.len()
             )));
         }
-        let (header, extension_bytes, padding_bytes) = build_header(volume, metadata, cancel)?;
+        let max_label = volume.occupancy.iter().copied().max().unwrap_or(0);
+        let (header, extension_bytes, padding_bytes) =
+            build_header(volume, metadata, max_label, cancel)?;
         let output_bytes = (header.len() as u64)
             .checked_add(extension_bytes)
             .and_then(|bytes| bytes.checked_add(padding_bytes))
@@ -253,9 +305,6 @@ impl VolumeCodec for NiftiCodec {
         write_extensions(writer, &metadata.extensions, metadata.endian, cancel)?;
         write_zero_padding(writer, padding_bytes, cancel)?;
         for chunk in volume.occupancy.chunks(IO_CHUNK_SIZE) {
-            if chunk.iter().any(|&value| value > 1) {
-                return Err(invalid("occupancy values must be zero or one"));
-            }
             write_all_checked(writer, chunk, "voxel payload", cancel)?;
         }
         Ok(())
@@ -816,19 +865,39 @@ fn decode_payload(
         .try_reserve_exact(voxel_count)
         .map_err(|_| AppError::Allocation { bytes: voxel_count })?;
 
-    let byte_scaling_is_identity =
+    let scaling_is_identity =
         header.scale_slope == 0.0 || (header.scale_slope == 1.0 && header.scale_intercept == 0.0);
-    if matches!(header.scalar, ScalarType::Uint8 | ScalarType::Int8) && byte_scaling_is_identity {
+    if matches!(header.scalar, ScalarType::Uint8) && scaling_is_identity {
         occupancy.resize(voxel_count, 0);
-        let mut normalized_non_binary = false;
         for chunk in occupancy.chunks_mut(IO_CHUNK_SIZE) {
             read_exact_limited(reader, consumed, chunk, "voxel payload", cancel)?;
-            for value in chunk {
-                if *value > 1 {
-                    normalized_non_binary = true;
-                    *value = 1;
-                }
+        }
+        return Ok((occupancy, false));
+    }
+    if matches!(header.scalar, ScalarType::Int8) && scaling_is_identity {
+        occupancy.resize(voxel_count, 0);
+        let mut normalized_non_binary = false;
+        let mut decoded = 0_usize;
+        while decoded < voxel_count {
+            let end = (decoded + IO_CHUNK_SIZE).min(voxel_count);
+            read_exact_limited(
+                reader,
+                consumed,
+                &mut occupancy[decoded..end],
+                "voxel payload",
+                cancel,
+            )?;
+            if !normalized_non_binary
+                && occupancy[decoded..end]
+                    .iter()
+                    .any(|&byte| i8::from_ne_bytes([byte]) < 0)
+            {
+                normalized_non_binary = true;
+                binarize_prefix(&mut occupancy[..end]);
+            } else if normalized_non_binary {
+                binarize_prefix(&mut occupancy[decoded..end]);
             }
+            decoded = end;
         }
         return Ok((occupancy, normalized_non_binary));
     }
@@ -837,6 +906,7 @@ fn decode_payload(
     let mut buffer = [0_u8; IO_CHUNK_SIZE];
     let mut normalized_non_binary = false;
     let mut decoded = 0_usize;
+    let preserve_u8_labels = header.scalar.is_integer() && scaling_is_identity;
     while decoded < voxel_count {
         cancel.check()?;
         let scalar_count = (voxel_count - decoded).min(scalars_per_chunk);
@@ -850,21 +920,48 @@ fn decode_payload(
         )?;
         for local_index in 0..scalar_count {
             let offset = local_index * header.scalar.bytes();
-            let raw = header.scalar.read_as_f64(
-                &buffer[offset..offset + header.scalar.bytes()],
-                header.metadata.endian,
-            );
-            let effective = if header.scale_slope == 0.0 {
-                raw
+            let slice = &buffer[offset..offset + header.scalar.bytes()];
+            if preserve_u8_labels {
+                if !normalized_non_binary {
+                    if let Some(label) = header
+                        .scalar
+                        .read_exact_u8_label(slice, header.metadata.endian)
+                    {
+                        occupancy.push(label);
+                    } else {
+                        normalized_non_binary = true;
+                        binarize_prefix(&mut occupancy);
+                        occupancy.push(1);
+                    }
+                } else {
+                    occupancy.push(u8::from(
+                        header
+                            .scalar
+                            .read_integer_nonzero(slice, header.metadata.endian),
+                    ));
+                }
             } else {
-                raw * header.scale_slope + header.scale_intercept
-            };
-            occupancy.push(u8::from(effective != 0.0));
-            normalized_non_binary |= effective != 0.0 && effective != 1.0;
+                let raw = header.scalar.read_as_f64(slice, header.metadata.endian);
+                let effective = if header.scale_slope == 0.0 {
+                    raw
+                } else {
+                    raw * header.scale_slope + header.scale_intercept
+                };
+                occupancy.push(u8::from(effective != 0.0));
+                normalized_non_binary |= effective != 0.0 && effective != 1.0;
+            }
         }
         decoded += scalar_count;
     }
     Ok((occupancy, normalized_non_binary))
+}
+
+fn binarize_prefix(voxels: &mut [u8]) {
+    for value in voxels {
+        if *value > 1 {
+            *value = 1;
+        }
+    }
 }
 
 fn geometry_from_metadata(
@@ -973,6 +1070,7 @@ fn valid_spacing(value: f64) -> f64 {
 fn build_header(
     volume: VolumeView<'_>,
     metadata: &NiftiMetadata,
+    max_label: u8,
     cancel: &CancellationToken,
 ) -> Result<(Vec<u8>, u64, u64)> {
     let extension_bytes = extension_byte_count(&metadata.extensions, cancel)?;
@@ -991,10 +1089,22 @@ fn build_header(
     let mut header = allocate_zeroed(prefix_size)?;
     match metadata.version {
         NiftiVersion::One => {
-            write_nifti_1_header(&mut header, volume.dimensions, metadata, voxel_offset)?;
+            write_nifti_1_header(
+                &mut header,
+                volume.dimensions,
+                metadata,
+                voxel_offset,
+                max_label,
+            )?;
         }
         NiftiVersion::Two => {
-            write_nifti_2_header(&mut header, volume.dimensions, metadata, voxel_offset)?;
+            write_nifti_2_header(
+                &mut header,
+                volume.dimensions,
+                metadata,
+                voxel_offset,
+                max_label,
+            )?;
         }
     }
     header[prefix_size - EXTENDER_SIZE] = u8::from(!metadata.extensions.is_empty());
@@ -1024,6 +1134,7 @@ fn write_nifti_1_header(
     dimensions: [u32; 3],
     metadata: &NiftiMetadata,
     voxel_offset: u64,
+    max_label: u8,
 ) -> Result<()> {
     let endian = metadata.endian;
     endian.write_i32(header, 0, 348);
@@ -1066,7 +1177,7 @@ fn write_nifti_1_header(
     header[122] = u8::try_from(metadata.slice_code)
         .map_err(|_| invalid("slice_code does not fit a NIfTI-1 header"))?;
     header[123] = metadata.xyzt_units;
-    endian.write_f32(header, 124, 1.0);
+    endian.write_f32(header, 124, f32::from(max_label));
     endian.write_f32(header, 128, 0.0);
     endian.write_f32(
         header,
@@ -1078,7 +1189,7 @@ fn write_nifti_1_header(
         136,
         narrow_f32(metadata.time_offset, "time_offset")?,
     );
-    endian.write_i32(header, 140, 1);
+    endian.write_i32(header, 140, i32::from(max_label));
     endian.write_i32(header, 144, 0);
     write_fixed_field(header, 148, 80, &metadata.description, "description")?;
     write_fixed_field(header, 228, 24, &metadata.auxiliary_file, "auxiliary_file")?;
@@ -1101,6 +1212,7 @@ fn write_nifti_2_header(
     dimensions: [u32; 3],
     metadata: &NiftiMetadata,
     voxel_offset: u64,
+    max_label: u8,
 ) -> Result<()> {
     let endian = metadata.endian;
     endian.write_i32(header, 0, 540);
@@ -1127,7 +1239,7 @@ fn write_nifti_2_header(
     );
     endian.write_f64(header, 176, 1.0);
     endian.write_f64(header, 184, 0.0);
-    endian.write_f64(header, 192, 1.0);
+    endian.write_f64(header, 192, f64::from(max_label));
     endian.write_f64(header, 200, 0.0);
     endian.write_f64(header, 208, metadata.slice_duration);
     endian.write_f64(header, 216, metadata.time_offset);
@@ -1562,6 +1674,15 @@ mod tests {
         slope: f64,
         intercept: f64,
     ) -> (Vec<u8>, bool) {
+        let scaling_is_identity = slope == 0.0 || (slope == 1.0 && intercept == 0.0);
+        if scaling_is_identity {
+            let all_u8 = !signed || payload.iter().all(|&byte| i8::from_ne_bytes([byte]) >= 0);
+            if all_u8 {
+                return (payload.to_vec(), false);
+            }
+            let occupancy = payload.iter().map(|&byte| u8::from(byte != 0)).collect();
+            return (occupancy, true);
+        }
         let mut occupancy = Vec::with_capacity(payload.len());
         let mut normalized_non_binary = false;
         for &byte in payload {
@@ -1570,11 +1691,7 @@ mod tests {
             } else {
                 f64::from(byte)
             };
-            let effective = if slope == 0.0 {
-                raw
-            } else {
-                raw * slope + intercept
-            };
+            let effective = raw * slope + intercept;
             occupancy.push(u8::from(effective != 0.0));
             normalized_non_binary |= effective != 0.0 && effective != 1.0;
         }
@@ -1668,15 +1785,27 @@ mod tests {
 
     #[test]
     fn supports_every_required_scalar_datatype() {
-        for (datatype, bitpix, payload) in [
-            (2, 8, vec![0, 2]),
-            (256, 8, vec![0, (-2_i8).cast_unsigned()]),
+        for (datatype, bitpix, payload, expected, expected_normalized) in [
+            (2, 8, vec![0, 2], [0, 2], false),
+            (256, 8, vec![0, 5], [0, 5], false),
+            (256, 8, vec![0, (-2_i8).cast_unsigned()], [0, 1], true),
+            (
+                4,
+                16,
+                two_value_payload(2, |bytes, offset| {
+                    Endian::Big.write_i16(bytes, offset, 7);
+                }),
+                [0, 7],
+                false,
+            ),
             (
                 4,
                 16,
                 two_value_payload(2, |bytes, offset| {
                     Endian::Big.write_i16(bytes, offset, -2);
                 }),
+                [0, 1],
+                true,
             ),
             (
                 512,
@@ -1684,6 +1813,17 @@ mod tests {
                 two_value_payload(2, |bytes, offset| {
                     Endian::Big.write_i16(bytes, offset, 2);
                 }),
+                [0, 2],
+                false,
+            ),
+            (
+                512,
+                16,
+                two_value_payload(2, |bytes, offset| {
+                    Endian::Big.write_i16(bytes, offset, 300);
+                }),
+                [0, 1],
+                true,
             ),
             (
                 8,
@@ -1691,6 +1831,8 @@ mod tests {
                 two_value_payload(4, |bytes, offset| {
                     Endian::Big.write_i32(bytes, offset, -2);
                 }),
+                [0, 1],
+                true,
             ),
             (
                 768,
@@ -1698,6 +1840,8 @@ mod tests {
                 two_value_payload(4, |bytes, offset| {
                     Endian::Big.write_u32(bytes, offset, 2);
                 }),
+                [0, 2],
+                false,
             ),
             (
                 1024,
@@ -1705,6 +1849,8 @@ mod tests {
                 two_value_payload(8, |bytes, offset| {
                     Endian::Big.write_i64(bytes, offset, -2);
                 }),
+                [0, 1],
+                true,
             ),
             (
                 1280,
@@ -1712,6 +1858,8 @@ mod tests {
                 two_value_payload(8, |bytes, offset| {
                     Endian::Big.write_u64(bytes, offset, u64::MAX);
                 }),
+                [0, 1],
+                true,
             ),
             (
                 16,
@@ -1719,6 +1867,8 @@ mod tests {
                 two_value_payload(4, |bytes, offset| {
                     Endian::Big.write_f32(bytes, offset, f32::NAN);
                 }),
+                [0, 1],
+                true,
             ),
             (
                 64,
@@ -1726,6 +1876,8 @@ mod tests {
                 two_value_payload(8, |bytes, offset| {
                     Endian::Big.write_f64(bytes, offset, f64::INFINITY);
                 }),
+                [0, 1],
+                true,
             ),
         ] {
             let decoded = decode(
@@ -1742,9 +1894,95 @@ mod tests {
                 NiftiVersion::Two,
             )
             .expect("required scalar datatype should decode");
-            assert_eq!(decoded.occupancy, [0, 1], "datatype {datatype}");
-            assert!(decoded.normalized_non_binary, "datatype {datatype}");
+            assert_eq!(decoded.occupancy, expected, "datatype {datatype}");
+            assert_eq!(
+                decoded.normalized_non_binary, expected_normalized,
+                "datatype {datatype}"
+            );
         }
+    }
+
+    #[test]
+    fn multilabel_nifti_round_trips_labels_and_caret_extension() {
+        let mut bytes = fixture(
+            NiftiVersion::One,
+            Endian::Little,
+            2,
+            8,
+            5,
+            &[0, 1, 3, 5, 7],
+            1.0,
+            0.0,
+        );
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CaretExtension><VolumeInformation Index=\"0\"><LabelTable><Label Key=\"1\" Red=\"1\" Green=\"1\" Blue=\"1\" Alpha=\"1\"><![CDATA[mandible]]></Label><Label Key=\"3\" Red=\"1\" Green=\"1\" Blue=\"1\" Alpha=\"1\"><![CDATA[skull]]></Label></LabelTable></VolumeInformation></CaretExtension>";
+        let padded_payload = crate::labels::encode_caret_label_table(
+            &crate::labels::parse_caret_label_table(xml).unwrap(),
+            None,
+        );
+        let ext_record_size = i32::try_from(padded_payload.len() + 8).unwrap();
+        let voxel_offset = NIFTI_1_PREFIX_SIZE + padded_payload.len() + 8;
+        let mut multilabel = vec![0_u8; voxel_offset + 5];
+        multilabel[..NIFTI_1_PREFIX_SIZE].copy_from_slice(&bytes[..NIFTI_1_PREFIX_SIZE]);
+        Endian::Little.write_f32(&mut multilabel, 108, voxel_offset as f32);
+        Endian::Little.write_i32(&mut multilabel, NIFTI_1_PREFIX_SIZE, ext_record_size);
+        Endian::Little.write_i32(&mut multilabel, NIFTI_1_PREFIX_SIZE + 4, 0);
+        multilabel[NIFTI_1_PREFIX_SIZE + 8..voxel_offset].copy_from_slice(&padded_payload);
+        multilabel[voxel_offset..].copy_from_slice(&[0, 1, 3, 5, 7]);
+        bytes = multilabel;
+
+        let decoded = decode(&bytes, NiftiVersion::One).unwrap();
+        assert_eq!(decoded.occupancy, [0, 1, 3, 5, 7]);
+        assert!(!decoded.normalized_non_binary);
+        assert_eq!(decoded.labels.len(), 2);
+        assert_eq!(decoded.labels[0].id, 1);
+        assert_eq!(decoded.labels[0].name.as_deref(), Some("mandible"));
+        assert_eq!(decoded.labels[1].id, 3);
+        assert_eq!(decoded.labels[1].name.as_deref(), Some("skull"));
+
+        let mut encoded = Vec::new();
+        NIFTI_CODEC
+            .encode(
+                VolumeView {
+                    dimensions: decoded.geometry.dimensions,
+                    occupancy: &decoded.occupancy,
+                    geometry: &decoded.geometry,
+                },
+                &decoded.save_state,
+                &mut encoded,
+                EncodeOptions {
+                    destination_variant: variant(NiftiVersion::One, Compression::None),
+                },
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        let reopened = decode(&encoded, NiftiVersion::One).unwrap();
+        assert_eq!(reopened.occupancy, [0, 1, 3, 5, 7]);
+        assert!(!reopened.normalized_non_binary);
+        assert_eq!(reopened.labels, decoded.labels);
+        assert_eq!(Endian::Little.read_f32(&encoded, 124), 7.0);
+        assert_eq!(Endian::Little.read_i32(&encoded, 140), 7);
+    }
+
+    #[test]
+    fn late_out_of_range_integer_retroactively_binarizes_earlier_labels() {
+        let mut payload = vec![0_u8; 6];
+        for (index, value) in [0_i16, 3, 300].into_iter().enumerate() {
+            Endian::Little.write_i16(&mut payload, index * 2, value);
+        }
+        let bytes = fixture(
+            NiftiVersion::One,
+            Endian::Little,
+            4,
+            16,
+            3,
+            &payload,
+            1.0,
+            0.0,
+        );
+        let decoded = decode(&bytes, NiftiVersion::One).unwrap();
+        assert_eq!(decoded.occupancy, [0, 1, 1]);
+        assert!(decoded.normalized_non_binary);
+        assert!(decoded.labels.is_empty());
     }
 
     fn two_value_payload(

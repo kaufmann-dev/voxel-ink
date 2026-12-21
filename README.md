@@ -1,11 +1,11 @@
 # VoxelInk
 
-[Install](#install) · [Formats](#formats) · [Tools](#tools) · [Shortcuts](#shortcuts) ·
+[Install](#install) · [Formats](#formats) · [Tools](#tools) · [Labels](#labels) · [Shortcuts](#shortcuts) ·
 [3D View](#3d-view) · [Leak Light](#leak-light) · [Development](#development)
 
-A native editor for Windows, macOS, and Linux for repairing binary voxel volumes, such as 3D masks.
-Inspect the volume in axial, coronal, sagittal, and 3D views, paint or erase voxels, bridge gaps,
-and fill cavities. Everything stays on your computer.
+A native editor for Windows, macOS, and Linux for repairing binary and 8-bit multilabel voxel
+volumes, such as 3D masks and segmentations. Inspect the volume in axial, coronal, sagittal, and 3D
+views, paint or erase voxels, bridge gaps, and fill cavities. Everything stays on your computer.
 
 ## Install
 
@@ -60,22 +60,36 @@ voxel-ink /path/to/mask.nii.gz
 | BINVOX 1 and 2      | `.binvox`         |                                |
 | MagicaVoxel 150     | `.vox`            | Multiple models, color editing |
 
-- Every nonzero value counts as filled. Saving a non-binary file makes it binary, after a warning.
+- Unscaled integer NIfTI volumes with labels `1`–`255` (including CaretExtension `<LabelTable>`
+  names), MagicaVoxel `.vox` files, and BINVOX 2 files keep their label IDs when saved.
+- Float, scaled, or out-of-range NIfTI files normalize nonzero values to `1` and warn before
+  saving. BINVOX 1 stays binary (`0`/`1`).
 - **Save As** keeps the format; it does not convert between formats.
 - VoxelInk refuses to overwrite a file that another program changed after you opened it.
 
 ## Tools
 
-| Tool                   | Key | What it does                                                |
-| ---------------------- | --- | ----------------------------------------------------------- |
-| Inspect                | `I` | Look around without editing                                 |
-| Paint                  | `B` | Add voxels                                                  |
-| Erase                  | `E` | Remove voxels                                               |
-| Bridge                 | `L` | Connect two points with a solid bar by dragging             |
-| Fill enclosed cavities |     | Fill every empty region that cannot reach the volume's edge |
+| Tool                   | Key | What it does                                                       |
+| ---------------------- | --- | ------------------------------------------------------------------ |
+| Inspect                | `I` | Look around without editing                                        |
+| Paint                  | `B` | Add voxels with the active label                                   |
+| Erase                  | `E` | Remove voxels                                                      |
+| Bridge                 | `L` | Connect two points with a solid bar by dragging                    |
+| Fill enclosed cavities |     | Fill enclosed empty regions that cannot reach the edge (active ID) |
 
 Highlighted voxels show what an edit will change. If a bridge is too large, shorten it or use a
 smaller brush.
+
+## Labels
+
+- Pick the **active label** in the **Labels** card to paint, bridge, or fill cavities with that ID.
+  Use **+ Add label** to create a new label ID and name (written to NIfTI `<LabelTable>` metadata
+  on save).
+- Toggle individual labels with the eye button, **Solo** one label, or **Show all**. Hidden labels
+  cannot be picked, edited, or collided with, and do not block **Leak Light** or **Fill enclosed
+  cavities**.
+- **Protect other labels** is on by default so Paint, Erase, and Bridge only touch empty voxels and
+  the active label. Turn it off to edit across any visible label.
 
 ## Shortcuts
 
@@ -108,9 +122,10 @@ follows your view, and **Collide with solid voxels** stops you at walls.
 
 ## Leak Light
 
-Shows where light from outside gets into the volume, which helps you find gaps. Pale yellow is
-closest to the outside, then orange, crimson, and purple; black is sealed or too far away. Natural
-openings light up too, so you decide what to close. It only changes the view, never the file.
+Shows where light from outside gets into the visible volume, which helps you find gaps. Pale yellow
+is closest to the outside, then orange, crimson, and purple; black is sealed or too far away.
+Natural openings light up too, so you decide what to close. It only changes the view, never the
+file.
 
 ## Development
 

@@ -6,8 +6,11 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use crossbeam_channel::{Receiver, Sender, bounded};
+use rayon::prelude::*;
 
-use crate::{AppError, Result, cancel::CancellationToken, error::checked_voxel_count};
+use crate::{
+    AppError, Result, cancel::CancellationToken, error::checked_voxel_count, labels::LabelMask,
+};
 
 pub const CHUNK_SIZE: u32 = 32;
 pub const CHUNK_VOXELS: usize = CHUNK_SIZE as usize * CHUNK_SIZE as usize * CHUNK_SIZE as usize;
@@ -114,6 +117,28 @@ impl ChunkInput {
         coord: ChunkCoord,
         cancellation: &CancellationToken,
     ) -> Result<Self> {
+        Self::copy_from_volume_visible(
+            dimensions,
+            occupancy,
+            LabelMask::ALL_NONZERO,
+            coord,
+            cancellation,
+        )
+    }
+
+    /// Copies one chunk and its one-voxel halo, masking hidden labels to `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for cancellation, invalid dimensions or chunk coordinates,
+    /// an occupancy-length mismatch, or a failed bounded allocation.
+    pub fn copy_from_volume_visible(
+        dimensions: [u32; 3],
+        occupancy: &[u8],
+        visible_labels: LabelMask,
+        coord: ChunkCoord,
+        cancellation: &CancellationToken,
+    ) -> Result<Self> {
         cancellation.check()?;
         let voxel_count = checked_voxel_count(dimensions)?;
         if occupancy.len() != voxel_count {
@@ -150,6 +175,7 @@ impl ChunkInput {
         let destination_x = usize::from(origin[0] == 0);
         let halo_width = halo_dimensions[0] as usize;
         let halo_plane = halo_width * halo_dimensions[1] as usize;
+        let all_visible = visible_labels == LabelMask::ALL_NONZERO;
         let mut has_occupied_core = false;
 
         for local_z in 0..halo_dimensions[2] {
@@ -174,15 +200,23 @@ impl ChunkInput {
                 let source = source_x_start + volume_width * (global_y + volume_height * global_z);
                 let destination =
                     destination_x + halo_width * local_y as usize + halo_plane * local_z as usize;
-                copied[destination..destination + copied_row_width]
-                    .copy_from_slice(&occupancy[source..source + copied_row_width]);
+                let dest_slice = &mut copied[destination..destination + copied_row_width];
+                dest_slice.copy_from_slice(&occupancy[source..source + copied_row_width]);
+                if !all_visible {
+                    for cell in dest_slice.iter_mut() {
+                        if *cell != 0 && !visible_labels.contains(*cell) {
+                            *cell = 0;
+                        }
+                    }
+                }
                 if !has_occupied_core
                     && (origin[1]..origin[1] + extent[1]).contains(&(global_y as u32))
                     && (origin[2]..origin[2] + extent[2]).contains(&(global_z as u32))
                 {
-                    let core_source =
-                        origin[0] as usize + volume_width * (global_y + volume_height * global_z);
-                    has_occupied_core = occupancy[core_source..core_source + extent[0] as usize]
+                    let core_start = HALO_WIDTH as usize
+                        + halo_width * local_y as usize
+                        + halo_plane * local_z as usize;
+                    has_occupied_core = copied[core_start..core_start + extent[0] as usize]
                         .iter()
                         .any(|&value| value != 0);
                 }
@@ -283,17 +317,19 @@ impl FaceAxis {
     }
 }
 
-/// A 16-byte GPU instance expanded into two triangles by the vertex shader.
+/// A 20-byte GPU instance expanded into two triangles by the vertex shader.
 ///
 /// `origin` is an integer grid boundary. Expansion subtracts 0.5 on every axis
 /// so voxel index coordinates remain voxel centers under the document affine.
 /// The packed word also carries four AO levels and a 10-bit octahedral normal
-/// derived from the surrounding occupancy field.
+/// derived from the surrounding occupancy field, and `label` carries the voxel
+/// label ID (`1..=255`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Pod, Zeroable)]
 pub struct CompactQuad {
     pub origin: [u32; 3],
     pub packed: u32,
+    pub label: u32,
 }
 
 /// Four leak-distance samples packed for a `Snorm16x4` vertex attribute.
@@ -376,9 +412,30 @@ impl CompactQuad {
         positive: bool,
         corner_occlusion: [u8; 4],
     ) -> Option<Self> {
+        Self::new_with_label(
+            origin,
+            u_length,
+            v_length,
+            normal_axis,
+            positive,
+            corner_occlusion,
+            1,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_label(
+        origin: [u32; 3],
+        u_length: u32,
+        v_length: u32,
+        normal_axis: FaceAxis,
+        positive: bool,
+        corner_occlusion: [u8; 4],
+        label: u8,
+    ) -> Option<Self> {
         let mut geometric_normal = [0.0; 3];
         geometric_normal[normal_axis.index()] = if positive { 1.0 } else { -1.0 };
-        Self::new_with_shading_normal(
+        Self::new_with_shading_normal_and_label(
             origin,
             u_length,
             v_length,
@@ -386,9 +443,11 @@ impl CompactQuad {
             positive,
             corner_occlusion,
             geometric_normal,
+            label,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new_with_shading_normal(
         origin: [u32; 3],
         u_length: u32,
@@ -398,6 +457,29 @@ impl CompactQuad {
         corner_occlusion: [u8; 4],
         shading_normal: [f32; 3],
     ) -> Option<Self> {
+        Self::new_with_shading_normal_and_label(
+            origin,
+            u_length,
+            v_length,
+            normal_axis,
+            positive,
+            corner_occlusion,
+            shading_normal,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_shading_normal_and_label(
+        origin: [u32; 3],
+        u_length: u32,
+        v_length: u32,
+        normal_axis: FaceAxis,
+        positive: bool,
+        corner_occlusion: [u8; 4],
+        shading_normal: [f32; 3],
+        label: u8,
+    ) -> Option<Self> {
         Self::new_with_encoded_shading_normal(
             origin,
             u_length,
@@ -406,9 +488,11 @@ impl CompactQuad {
             positive,
             corner_occlusion,
             encode_octahedral_normal(shading_normal)?,
+            label,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_encoded_shading_normal(
         origin: [u32; 3],
         u_length: u32,
@@ -417,11 +501,13 @@ impl CompactQuad {
         positive: bool,
         corner_occlusion: [u8; 4],
         shading_normal: u16,
+        label: u8,
     ) -> Option<Self> {
         if !(1..=CHUNK_SIZE).contains(&u_length)
             || !(1..=CHUNK_SIZE).contains(&v_length)
             || corner_occlusion.into_iter().any(|level| level > 3)
             || u32::from(shading_normal) > Self::SHADING_NORMAL_MASK
+            || label == 0
         {
             return None;
         }
@@ -436,7 +522,16 @@ impl CompactQuad {
         let diagonal_13 = u16::from(corner_occlusion[1]) + u16::from(corner_occlusion[3]);
         packed |= u32::from(diagonal_02 > diagonal_13) << Self::FLIPPED_DIAGONAL_SHIFT;
         packed |= u32::from(shading_normal) << Self::SHADING_NORMAL_SHIFT;
-        Some(Self { origin, packed })
+        Some(Self {
+            origin,
+            packed,
+            label: u32::from(label),
+        })
+    }
+
+    #[must_use]
+    pub const fn label(self) -> u8 {
+        (self.label & 0xff) as u8
     }
 
     #[must_use]
@@ -818,6 +913,7 @@ struct PlaneLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FaceCell {
     direction: i8,
+    label: u8,
     corner_occlusion: [u8; 4],
     shading_normal: u16,
 }
@@ -825,6 +921,7 @@ struct FaceCell {
 impl FaceCell {
     const EMPTY: Self = Self {
         direction: 0,
+        label: 0,
         corner_occlusion: [0; 4],
         shading_normal: 0,
     };
@@ -896,15 +993,17 @@ fn fill_face_mask(
             let negative_index = layout.plane * normal_stride
                 + (u + HALO_WIDTH as usize) * u_stride
                 + (v + HALO_WIDTH as usize) * v_stride;
-            let occupied_negative = input.occupancy[negative_index] != 0;
-            let occupied_positive = input.occupancy[negative_index + normal_stride] != 0;
+            let label_negative = input.occupancy[negative_index];
+            let label_positive = input.occupancy[negative_index + normal_stride];
+            let occupied_negative = label_negative != 0;
+            let occupied_positive = label_positive != 0;
 
-            let direction = match (occupied_negative, occupied_positive) {
+            let (direction, label) = match (occupied_negative, occupied_positive) {
                 // A neighboring chunk owns a face when the occupied voxel is
                 // in that chunk, even though it appears in this chunk's halo.
-                (true, false) if layout.plane > 0 => 1,
-                (false, true) if layout.plane < layout.normal_extent => -1,
-                _ => 0,
+                (true, false) if layout.plane > 0 => (1, label_negative),
+                (false, true) if layout.plane < layout.normal_extent => (-1, label_positive),
+                _ => (0, 0),
             };
             if direction == 0 {
                 mask[v * layout.u_extent + u] = FaceCell::EMPTY;
@@ -936,6 +1035,7 @@ fn fill_face_mask(
             };
             mask[v * layout.u_extent + u] = FaceCell {
                 direction,
+                label,
                 corner_occlusion,
                 shading_normal,
             };
@@ -992,6 +1092,7 @@ fn emit_greedy_quads(
                 face.direction > 0,
                 face.corner_occlusion,
                 face.shading_normal,
+                face.label,
             )
             .ok_or_else(|| {
                 AppError::InvalidDimensions("greedy quad exceeded chunk bounds".into())
@@ -1033,7 +1134,11 @@ fn occupancy_surface_normal(
                         + z * halo_strides[2] as isize,
                 )
                 .expect("padded occupancy neighborhood stays nonnegative");
-                let occupied = f32::from(input.occupancy[neighbor]);
+                let occupied = if input.occupancy[neighbor] != 0 {
+                    1.0
+                } else {
+                    0.0
+                };
                 for axis in 0..3 {
                     let [first_tangent, second_tangent] = match axis {
                         0 => [1, 2],
@@ -1182,6 +1287,64 @@ fn try_push_quad(quads: &mut Vec<CompactQuad>, quad: CompactQuad) -> Result<()> 
     }
     quads.push(quad);
     Ok(())
+}
+
+/// Returns every chunk whose core or one-voxel halo contains at least one
+/// voxel whose label belongs to `changed_labels`.
+#[must_use]
+pub fn invalidated_chunks_for_label_mask(
+    dimensions: [u32; 3],
+    occupancy: &[u8],
+    changed_labels: LabelMask,
+) -> Vec<ChunkCoord> {
+    if changed_labels.is_empty() || dimensions.contains(&0) {
+        return Vec::new();
+    }
+    let grid = chunk_grid(dimensions);
+    let total_chunks = grid
+        .into_iter()
+        .try_fold(1_usize, |total, axis| total.checked_mul(axis as usize))
+        .unwrap_or(0);
+    let gx = grid[0] as usize;
+    let gxy = gx * grid[1] as usize;
+    let width = dimensions[0] as usize;
+    let height = dimensions[1] as usize;
+    let plane = width * height;
+    if occupancy.len() != plane.saturating_mul(dimensions[2] as usize) {
+        return Vec::new();
+    }
+    (0..total_chunks)
+        .into_par_iter()
+        .filter_map(|linear| {
+            let cz = (linear / gxy) as u32;
+            let rem = linear % gxy;
+            let cy = (rem / gx) as u32;
+            let cx = (rem % gx) as u32;
+            let coord = ChunkCoord::new(cx, cy, cz);
+            let origin = coord.origin()?;
+            let extent = coord.extent(dimensions)?;
+            let x0 = origin[0].saturating_sub(HALO_WIDTH) as usize;
+            let x1 = (origin[0] as usize + extent[0] as usize + HALO_WIDTH as usize).min(width);
+            let y0 = origin[1].saturating_sub(HALO_WIDTH) as usize;
+            let y1 = (origin[1] as usize + extent[1] as usize + HALO_WIDTH as usize).min(height);
+            let z0 = origin[2].saturating_sub(HALO_WIDTH) as usize;
+            let z1 = (origin[2] as usize + extent[2] as usize + HALO_WIDTH as usize)
+                .min(dimensions[2] as usize);
+            for z in z0..z1 {
+                let z_base = z * plane;
+                for y in y0..y1 {
+                    let row_start = z_base + y * width;
+                    if occupancy[row_start + x0..row_start + x1]
+                        .iter()
+                        .any(|&value| changed_labels.contains(value))
+                    {
+                        return Some(coord);
+                    }
+                }
+            }
+            None
+        })
+        .collect()
 }
 
 #[must_use]
@@ -1822,7 +1985,7 @@ mod tests {
 
     #[test]
     fn compact_quad_expansion_has_outward_winding_and_half_voxel_offset() {
-        assert_eq!(size_of::<CompactQuad>(), 16);
+        assert_eq!(size_of::<CompactQuad>(), 20);
         let positive = CompactQuad::new([4, 7, 9], 3, 2, FaceAxis::Y, true, [0; 4]).unwrap();
         let negative = CompactQuad::new([4, 7, 9], 3, 2, FaceAxis::Y, false, [0; 4]).unwrap();
         assert_eq!(positive.expanded_vertex(0), Some([3.5, 6.5, 8.5]));
@@ -2200,7 +2363,7 @@ mod tests {
         let mesh = mesh([32, 32, 32], &occupancy, ChunkCoord::new(0, 0, 0));
         assert_eq!(mesh.exposed_voxel_faces, 98_304);
         assert_eq!(mesh.quads.len(), 98_304);
-        assert_eq!(mesh.gpu_bytes(), 1_572_864);
+        assert_eq!(mesh.gpu_bytes(), 98_304 * size_of::<CompactQuad>());
 
         let cancellation = CancellationToken::default();
         let mut budget = MeshMemoryBudget::default();
@@ -2277,5 +2440,114 @@ mod tests {
         assert_eq!(budget.used_bytes(), 40);
         budget.try_replace(background, 60).unwrap();
         assert_eq!(budget.used_bytes(), 100);
+    }
+
+    #[test]
+    fn greedy_meshing_separates_adjacent_labels_and_exposes_faces_when_a_label_is_hidden() {
+        let dimensions = [2, 1, 1];
+        let occupancy = [1_u8, 7];
+        let all_visible = ChunkInput::copy_from_volume_visible(
+            dimensions,
+            &occupancy,
+            LabelMask::ALL_NONZERO,
+            ChunkCoord::new(0, 0, 0),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let all_mesh = mesh_chunk(
+            &all_visible,
+            tag(ChunkCoord::new(0, 0, 0)),
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .mesh;
+        // Adjacent labels 1 and 7 must not merge on top/bottom/front/back faces.
+        let top_faces: Vec<_> = all_mesh
+            .quads
+            .iter()
+            .filter(|quad| quad.normal_axis() == FaceAxis::Z && quad.positive())
+            .collect();
+        assert_eq!(top_faces.len(), 2);
+        assert!(top_faces.iter().any(|quad| quad.label() == 1));
+        assert!(top_faces.iter().any(|quad| quad.label() == 7));
+        // The internal interface between two visible labels emits no face.
+        assert_eq!(all_mesh.exposed_voxel_faces, 10);
+
+        // Hiding label 7 exposes label 1's +X face and leaves only label 1's 6 faces.
+        let only_one = ChunkInput::copy_from_volume_visible(
+            dimensions,
+            &occupancy,
+            LabelMask::single(1),
+            ChunkCoord::new(0, 0, 0),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let one_mesh = mesh_chunk(
+            &only_one,
+            tag(ChunkCoord::new(0, 0, 0)),
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .mesh;
+        assert_eq!(one_mesh.exposed_voxel_faces, 6);
+        assert!(one_mesh.quads.iter().all(|quad| quad.label() == 1));
+        assert!(
+            one_mesh
+                .quads
+                .iter()
+                .any(|quad| quad.normal_axis() == FaceAxis::X && quad.positive())
+        );
+    }
+
+    #[test]
+    fn high_label_ids_produce_the_same_shading_normals_as_label_one() {
+        let dimensions = [5, 5, 5];
+        let mut binary = vec![0_u8; 125];
+        let mut labeled = vec![0_u8; 125];
+        for z in 1..=3 {
+            for y in 1..=3 {
+                for x in 1..=3 {
+                    let index = x + 5 * (y + 5 * z);
+                    binary[index] = 1;
+                    labeled[index] = if x == 1 { 7 } else { 200 };
+                }
+            }
+        }
+        let binary_mesh = mesh(dimensions, &binary, ChunkCoord::new(0, 0, 0));
+        let labeled_mesh = mesh(dimensions, &labeled, ChunkCoord::new(0, 0, 0));
+        // For every single voxel face on the outer surface, the shading normal
+        // depends only on visible occupancy, never on numeric label magnitude.
+        let binary_corner = binary_mesh
+            .quads
+            .iter()
+            .find(|quad| {
+                quad.origin == [1, 1, 1] && quad.normal_axis() == FaceAxis::X && !quad.positive()
+            })
+            .unwrap();
+        let labeled_corner = labeled_mesh
+            .quads
+            .iter()
+            .find(|quad| {
+                quad.origin == [1, 1, 1] && quad.normal_axis() == FaceAxis::X && !quad.positive()
+            })
+            .unwrap();
+        assert_eq!(
+            binary_corner.shading_normal(),
+            labeled_corner.shading_normal()
+        );
+    }
+
+    #[test]
+    fn label_mask_invalidation_finds_owning_and_halo_chunks_only() {
+        let dimensions = [96, 32, 32];
+        let mut occupancy = vec![0_u8; 96 * 32 * 32];
+        // Voxel at x=32 sits on the boundary of chunk (1,0,0), so chunk (0,0,0) consumes its halo.
+        occupancy[32] = 5;
+        let chunks =
+            invalidated_chunks_for_label_mask(dimensions, &occupancy, LabelMask::single(5));
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.contains(&ChunkCoord::new(0, 0, 0)));
+        assert!(chunks.contains(&ChunkCoord::new(1, 0, 0)));
+        assert!(!chunks.contains(&ChunkCoord::new(2, 0, 0)));
     }
 }

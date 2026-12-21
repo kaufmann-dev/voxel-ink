@@ -462,7 +462,7 @@ pub fn ray_surface_hit(
     ray_surface_hit_with_occupancy(geometry, world_ray, |index| {
         occupancy
             .get(usize::try_from(index).ok()?)
-            .map(|&value| value == 1)
+            .map(|&value| value != 0)
     })
 }
 

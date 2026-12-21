@@ -8,12 +8,14 @@ use crate::{
         VolumeCodec, VoxMetadata,
     },
     error::{MAX_INPUT_BYTES, checked_voxel_count},
+    labels::{LabelDescriptor, LabelMask},
     volume::{SpatialUnits, VolumeGeometry, VolumeView},
 };
 
 const FORMAT: &str = "VOX";
 const VOX_VERSION: u32 = 150;
 const CHUNK_HEADER_BYTES: u64 = 12;
+const RGBA_CHUNK_CONTENT_BYTES: u32 = 1024;
 const IO_BUFFER_BYTES: usize = 64 * 1024;
 const XYZI_RECORD_BYTES: usize = 4;
 
@@ -75,8 +77,9 @@ impl VolumeCodec for VoxCodec {
         let mut remaining = u64::from(main.children_bytes);
         let mut dimensions = None;
         let mut occupancy = None;
+        let mut palette = None;
+        let mut present_labels = LabelMask::EMPTY;
         let mut xyzi_seen = false;
-        let mut normalized_non_binary = false;
 
         while remaining != 0 {
             cancel.check()?;
@@ -150,7 +153,7 @@ impl VolumeCodec for VoxCodec {
                             "XYZI chunk has an invalid size or child list",
                         ));
                     }
-                    normalized_non_binary |= read_xyzi(
+                    present_labels = read_xyzi(
                         &mut buffered,
                         chunk.content_bytes,
                         parsed_dimensions,
@@ -158,6 +161,16 @@ impl VolumeCodec for VoxCodec {
                         cancel,
                     )?;
                     xyzi_seen = true;
+                }
+                b"RGBA" => {
+                    if chunk.content_bytes != RGBA_CHUNK_CONTENT_BYTES || chunk.children_bytes != 0
+                    {
+                        return Err(AppError::invalid(
+                            FORMAT,
+                            "RGBA chunk must contain 1024 bytes and no children",
+                        ));
+                    }
+                    palette = Some(read_rgba(&mut buffered)?);
                 }
                 _ => skip_exact(&mut buffered, payload_bytes, cancel)?,
             }
@@ -186,13 +199,21 @@ impl VolumeCodec for VoxCodec {
             Err(error) => return Err(stream_error("read trailing data", error)),
         }
 
+        let labels = palette
+            .as_deref()
+            .map(|palette| labels_from_palette(palette, present_labels))
+            .unwrap_or_default();
         let geometry = identity_geometry(dimensions)?;
         Ok(DecodedVolume {
             occupancy,
             geometry,
-            save_state: CodecSaveState::Vox(VoxMetadata { dimensions }),
+            save_state: CodecSaveState::Vox(VoxMetadata {
+                dimensions,
+                palette,
+            }),
             source_variant: SourceVariant::Vox,
-            normalized_non_binary,
+            normalized_non_binary: false,
+            labels,
         })
     }
 
@@ -216,9 +237,15 @@ impl VolumeCodec for VoxCodec {
             .checked_mul(4)
             .and_then(|bytes| bytes.checked_add(4))
             .ok_or_else(|| AppError::invalid(FORMAT, "XYZI chunk is too large"))?;
+        let rgba_chunk_bytes = if metadata.palette.is_some() {
+            12_u32 + RGBA_CHUNK_CONTENT_BYTES
+        } else {
+            0
+        };
         let main_children_bytes = 24_u32
             .checked_add(12)
             .and_then(|bytes| bytes.checked_add(xyzi_content_bytes))
+            .and_then(|bytes| bytes.checked_add(rgba_chunk_bytes))
             .ok_or_else(|| AppError::invalid(FORMAT, "MAIN chunk is too large"))?;
 
         let mut buffered = Vec::new();
@@ -259,7 +286,7 @@ impl VolumeCodec for VoxCodec {
                     }
                     voxels_until_cancel_check -= 1;
                     if value != 0 {
-                        push_xyzi_record(writer, &mut buffered, [x, y, z, 1])?;
+                        push_xyzi_record(writer, &mut buffered, [x, y, z, value])?;
                     }
                     x = x.wrapping_add(1);
                 }
@@ -272,6 +299,12 @@ impl VolumeCodec for VoxCodec {
             writer
                 .write_all(&buffered)
                 .map_err(|error| stream_error("flush encoded data", error))?;
+        }
+        if let Some(palette) = metadata.palette.as_deref() {
+            write_chunk_header(writer, *b"RGBA", RGBA_CHUNK_CONTENT_BYTES, 0)?;
+            for entry in palette {
+                write_bytes(writer, entry)?;
+            }
         }
         writer
             .flush()
@@ -316,7 +349,7 @@ fn read_xyzi(
     dimensions: [u32; 3],
     occupancy: &mut [u8],
     cancel: &CancellationToken,
-) -> Result<bool> {
+) -> Result<LabelMask> {
     let voxel_records = read_u32(reader, "XYZI voxel count")?;
     let expected_content = voxel_records
         .checked_mul(4)
@@ -344,7 +377,7 @@ fn read_xyzi(
     let nx = nx?;
     let ny = ny?;
     let nz = nz?;
-    let mut normalized_non_binary = false;
+    let mut present_labels = LabelMask::EMPTY;
     let mut records_until_cancel_check = 0_usize;
 
     for _ in 0..voxel_records {
@@ -376,10 +409,35 @@ fn read_xyzi(
                 format!("XYZI contains duplicate voxel ({x}, {y}, {z})"),
             ));
         }
-        occupancy[index] = 1;
-        normalized_non_binary |= palette_index != 1;
+        occupancy[index] = palette_index;
+        present_labels.insert(palette_index);
     }
-    Ok(normalized_non_binary)
+    Ok(present_labels)
+}
+
+fn read_rgba(reader: &mut impl Read) -> Result<Box<[[u8; 4]; 256]>> {
+    let mut bytes = [0_u8; RGBA_CHUNK_CONTENT_BYTES as usize];
+    read_exact_field(reader, &mut bytes, "RGBA palette")?;
+    let mut palette = Box::new([[0_u8; 4]; 256]);
+    for (entry, chunk) in palette.iter_mut().zip(bytes.chunks_exact(4)) {
+        entry.copy_from_slice(chunk);
+    }
+    Ok(palette)
+}
+
+fn labels_from_palette(palette: &[[u8; 4]; 256], present: LabelMask) -> Vec<LabelDescriptor> {
+    let mut labels = Vec::new();
+    for id in 1..=u8::MAX {
+        if present.contains(id) {
+            let [r, g, b, _] = palette[usize::from(id - 1)];
+            labels.push(LabelDescriptor {
+                id,
+                name: None,
+                color: Some([r, g, b]),
+            });
+        }
+    }
+    labels
 }
 
 fn validate_volume(volume: VolumeView<'_>, expected_dimensions: [u32; 3]) -> Result<u32> {
@@ -405,13 +463,8 @@ fn validate_volume(volume: VolumeView<'_>, expected_dimensions: [u32; 3]) -> Res
         )));
     }
     volume.occupancy.iter().try_fold(0_u32, |count, &value| {
-        if value > 1 {
-            return Err(AppError::InvalidDimensions(
-                "occupancy must contain only zero or one".into(),
-            ));
-        }
         count
-            .checked_add(u32::from(value))
+            .checked_add(u32::from(value != 0))
             .ok_or_else(|| AppError::invalid(FORMAT, "occupied voxel count overflow"))
     })
 }
@@ -618,13 +671,13 @@ mod tests {
             decoded
                 .occupancy
                 .iter()
-                .filter(|&&value| value == 1)
+                .filter(|&&value| value != 0)
                 .count(),
             2
         );
         assert_eq!(decoded.occupancy[0], 1);
-        assert_eq!(decoded.occupancy[23], 1);
-        assert!(decoded.normalized_non_binary);
+        assert_eq!(decoded.occupancy[23], 7);
+        assert!(!decoded.normalized_non_binary);
     }
 
     #[test]
@@ -678,10 +731,13 @@ mod tests {
     }
 
     #[test]
-    fn encode_round_trip_writes_palette_index_one() {
+    fn encode_round_trip_preserves_palette_indices_and_rgba_chunk() {
         let dimensions = [3, 2, 2];
         let geometry = identity_geometry(dimensions).unwrap();
-        let occupancy = [0, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1];
+        let occupancy = [0, 1, 0, 2, 7, 0, 0, 0, 3, 0, 255, 1];
+        let mut palette = Box::new([[0_u8; 4]; 256]);
+        palette[0] = [10, 20, 30, 255];
+        palette[6] = [200, 150, 50, 255];
         let mut encoded = Vec::new();
         VOX_CODEC
             .encode(
@@ -690,7 +746,10 @@ mod tests {
                     occupancy: &occupancy,
                     geometry: &geometry,
                 },
-                &CodecSaveState::Vox(VoxMetadata { dimensions }),
+                &CodecSaveState::Vox(VoxMetadata {
+                    dimensions,
+                    palette: Some(palette.clone()),
+                }),
                 &mut encoded,
                 EncodeOptions {
                     destination_variant: SourceVariant::Vox,
@@ -702,6 +761,19 @@ mod tests {
         let decoded = decode(encoded).unwrap();
         assert_eq!(decoded.occupancy, occupancy);
         assert!(!decoded.normalized_non_binary);
+        assert_eq!(
+            decoded.save_state,
+            CodecSaveState::Vox(VoxMetadata {
+                dimensions,
+                palette: Some(palette),
+            })
+        );
+        assert!(
+            decoded
+                .labels
+                .iter()
+                .any(|label| label.id == 7 && label.color == Some([200, 150, 50]))
+        );
     }
 
     #[test]
@@ -724,7 +796,10 @@ mod tests {
                     occupancy: &occupancy,
                     geometry: &geometry,
                 },
-                &CodecSaveState::Vox(VoxMetadata { dimensions }),
+                &CodecSaveState::Vox(VoxMetadata {
+                    dimensions,
+                    palette: None,
+                }),
                 &mut writer,
                 EncodeOptions {
                     destination_variant: SourceVariant::Vox,
@@ -806,6 +881,7 @@ mod tests {
                 },
                 &CodecSaveState::Vox(VoxMetadata {
                     dimensions: [1, 1, 1],
+                    palette: None,
                 }),
                 &mut Vec::new(),
                 EncodeOptions {

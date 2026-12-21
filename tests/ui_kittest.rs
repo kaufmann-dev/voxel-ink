@@ -2109,10 +2109,8 @@ fn a_same_frame_focus_loss_prevents_a_new_raw_stroke() {
 #[test]
 fn normalized_overwrite_requires_an_explicit_native_prompt_choice() {
     let directory = tempdir().unwrap();
-    let path = directory.path().join("normalized.binvox");
-    let mut bytes = b"#binvox 2\ndim 1 1 1\ntranslate 0 0 0\nscale 1\ndata\n".to_vec();
-    bytes.extend_from_slice(&[2, 1]);
-    fs::write(&path, bytes).unwrap();
+    let path = directory.path().join("normalized.nii");
+    write_nifti_f32(&path, [1, 1, 1], &[2.5]);
     let mut harness = app_harness(Some(path));
     wait_for_label(&mut harness, "non-binary source normalized; save required");
 
@@ -2135,6 +2133,120 @@ fn normalized_overwrite_requires_an_explicit_native_prompt_choice() {
             .query_by_label("non-binary source normalized; save required")
             .is_some()
     );
+}
+
+#[test]
+fn multilabel_nifti_exposes_labels_visibility_protection_and_add_label_in_ui() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("cranio-ui.nii");
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CaretExtension><VolumeInformation Index="0"><LabelTable><Label Key="1" Red="1" Green="1" Blue="1" Alpha="1"><![CDATA[mandible]]></Label><Label Key="3" Red="1" Green="1" Blue="1" Alpha="1"><![CDATA[skull]]></Label></LabelTable></VolumeInformation></CaretExtension>"#;
+    write_nifti_multilabel_u8(
+        &path,
+        [5, 5, 1],
+        &{
+            let mut voxels = vec![0_u8; 25];
+            voxels[0] = 1;
+            voxels[12] = 3;
+            voxels
+        },
+        xml,
+    );
+
+    let mut harness = app_harness_with_size(Some(path), [900.0, 620.0]);
+    wait_for_label(&mut harness, "2 occupied");
+    assert!(
+        harness
+            .query_by_label("non-binary source normalized; save required")
+            .is_none(),
+        "integer multilabel NIfTI must not trigger binary normalization"
+    );
+    assert!(harness.query_by_label("Select label 1: mandible").is_some());
+    assert!(harness.query_by_label("Select label 3: skull").is_some());
+    assert_eq!(
+        harness
+            .get_by_label("Select label 1: mandible")
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::True)
+    );
+    assert_eq!(
+        harness
+            .get_by_label("Protect other labels")
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::True)
+    );
+
+    // Ensure the Labels card fits cleanly within the minimum-width repair panel.
+    let panel = harness
+        .get_by_role_and_label(Role::Pane, "Repair volume controls")
+        .rect();
+    let labels_card = harness.get_by_label("Label controls").rect();
+    assert!(
+        labels_card.left() >= panel.left() + 11.0 && labels_card.right() <= panel.right() - 11.0,
+        "Labels card escaped panel margins: panel {panel:?}, card {labels_card:?}"
+    );
+
+    // Hide active label 1: displays hidden warning and disables Fill enclosed cavities.
+    harness.get_by_label("Hide mandible").click_accesskit();
+    wait_for_label(&mut harness, "Show mandible");
+    wait_for_label(&mut harness, "Active label is hidden");
+    assert!(
+        harness
+            .get_by_label("Fill enclosed cavities")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // Selecting skull makes it active and restores Fill enclosed cavities.
+    harness
+        .get_by_label("Select label 3: skull")
+        .click_accesskit();
+    wait_for_label_absence(&mut harness, "Active label is hidden");
+    assert_eq!(
+        harness
+            .get_by_label("Select label 3: skull")
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::True)
+    );
+
+    // Show all restores mandible visibility.
+    harness.get_by_label("Show all").click_accesskit();
+    wait_for_label(&mut harness, "Hide mandible");
+
+    // Toggle Protect other labels off.
+    harness
+        .get_by_label("Protect other labels")
+        .click_accesskit();
+    wait_for_label(&mut harness, "can modify any visible label");
+
+    // Add a new label while verifying typing 'b'/'e' in the text field does not switch tools.
+    harness.get_by_label("+ Add label").scroll_to_me();
+    for _ in 0..3 {
+        harness.step();
+    }
+    harness.get_by_label("+ Add label").click_accesskit();
+    harness.step();
+    harness.step();
+    harness.get_by_role(Role::TextInput).focus();
+    harness.step();
+    harness.key_press(egui::Key::B);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("bone".into()));
+    harness.step();
+    assert_eq!(
+        tool_toggled(&harness, "Inspect (I)"),
+        Some(Toggled::True),
+        "typing inside the label name field must not trigger tool shortcuts"
+    );
+    harness.get_by_label("Add").click_accesskit();
+    harness.step();
+    wait_for_label(&mut harness, "Select label 2: bone");
+    wait_for_label(&mut harness, "modified");
 }
 
 #[test]
@@ -2743,4 +2855,86 @@ fn write_nifti_u8(path: &std::path::Path, dimensions: [u32; 3], occupancy: &[u8]
     bytes[344..348].copy_from_slice(b"n+1\0");
     bytes[352..].copy_from_slice(occupancy);
     fs::write(path, bytes).expect("NIfTI fixture should be written");
+}
+
+fn write_nifti_f32(path: &std::path::Path, dimensions: [u32; 3], values: &[f32]) {
+    let expected_len = dimensions
+        .into_iter()
+        .map(|axis| axis as usize)
+        .product::<usize>();
+    assert_eq!(values.len(), expected_len);
+
+    let mut bytes = vec![0_u8; 352 + values.len() * 4];
+    bytes[0..4].copy_from_slice(&348_i32.to_le_bytes());
+    let dimensions = dimensions.map(|axis| i16::try_from(axis).unwrap());
+    for (index, value) in [3_i16, dimensions[0], dimensions[1], dimensions[2]]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = 40 + index * 2;
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for index in 4..8 {
+        let offset = 40 + index * 2;
+        bytes[offset..offset + 2].copy_from_slice(&1_i16.to_le_bytes());
+    }
+    bytes[70..72].copy_from_slice(&16_i16.to_le_bytes());
+    bytes[72..74].copy_from_slice(&32_i16.to_le_bytes());
+    for index in 1..=3 {
+        let offset = 76 + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+    }
+    bytes[108..112].copy_from_slice(&352.0_f32.to_le_bytes());
+    bytes[123] = 2;
+    bytes[344..348].copy_from_slice(b"n+1\0");
+    for (index, &value) in values.iter().enumerate() {
+        let offset = 352 + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fs::write(path, bytes).expect("float32 NIfTI fixture should be written");
+}
+
+fn write_nifti_multilabel_u8(
+    path: &std::path::Path,
+    dimensions: [u32; 3],
+    voxels: &[u8],
+    caret_xml: &[u8],
+) {
+    let mut payload = caret_xml.to_vec();
+    let rem = (payload.len() + 8) % 16;
+    if rem != 0 {
+        payload.resize(payload.len() + (16 - rem), 0);
+    }
+    let esize = i32::try_from(payload.len() + 8).unwrap();
+    let voxel_offset = 352 + payload.len() + 8;
+    let mut bytes = vec![0_u8; voxel_offset + voxels.len()];
+    bytes[0..4].copy_from_slice(&348_i32.to_le_bytes());
+    let dimensions = dimensions.map(|axis| i16::try_from(axis).unwrap());
+    for (index, value) in [3_i16, dimensions[0], dimensions[1], dimensions[2]]
+        .into_iter()
+        .enumerate()
+    {
+        let offset = 40 + index * 2;
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for index in 4..8 {
+        let offset = 40 + index * 2;
+        bytes[offset..offset + 2].copy_from_slice(&1_i16.to_le_bytes());
+    }
+    bytes[70..72].copy_from_slice(&2_i16.to_le_bytes());
+    bytes[72..74].copy_from_slice(&8_i16.to_le_bytes());
+    for index in 1..=3 {
+        let offset = 76 + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&1.0_f32.to_le_bytes());
+    }
+    bytes[108..112].copy_from_slice(&(voxel_offset as f32).to_le_bytes());
+    bytes[112..116].copy_from_slice(&1.0_f32.to_le_bytes());
+    bytes[123] = 2;
+    bytes[344..348].copy_from_slice(b"n+1\0");
+    bytes[348] = 1;
+    bytes[352..356].copy_from_slice(&esize.to_le_bytes());
+    bytes[356..360].copy_from_slice(&0_i32.to_le_bytes());
+    bytes[360..voxel_offset].copy_from_slice(&payload);
+    bytes[voxel_offset..].copy_from_slice(voxels);
+    fs::write(path, bytes).expect("multilabel NIfTI fixture should be written");
 }

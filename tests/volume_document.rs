@@ -3,7 +3,7 @@ mod common;
 use std::time::SystemTime;
 
 use voxel_ink::{
-    VolumeDocument,
+    LabelMask, VolumeDocument,
     cancel::CancellationToken,
     codecs::SourceVariant,
     volume::{HISTORY_BYTES, HISTORY_TRANSACTIONS, SourceIdentity},
@@ -21,10 +21,14 @@ fn shared_values(document: &VolumeDocument) -> Vec<u8> {
 }
 
 #[test]
-fn construction_requires_exact_binary_occupancy() {
+fn construction_validates_dimensions_and_accepts_multilabel_voxels() {
     assert!(try_make_document([2, 1, 1], vec![0], false).is_err());
     assert!(try_make_document([2, 1, 1], vec![0, 1, 0], false).is_err());
-    assert!(try_make_document([2, 1, 1], vec![0, 2], false).is_err());
+    let multilabel = try_make_document([2, 1, 1], vec![0, 2], false).unwrap();
+    assert_eq!(multilabel.occupied_count(), 1);
+    assert_eq!(multilabel.value([1, 0, 0]), Some(2));
+    assert_eq!(multilabel.active_label(), 2);
+    assert!(multilabel.summary().is_multilabel);
 }
 
 #[test]
@@ -333,4 +337,143 @@ fn cavity_fill_cancellation_is_atomic() {
     assert_eq!(document.view().occupancy, &[0; 27]);
     assert_eq!(document.revision(), 1);
     assert!(!document.summary().can_undo);
+}
+
+#[test]
+fn multilabel_protection_visibility_and_exact_undo_redo() {
+    let mut document = make_document([4, 1, 1], vec![0, 1, 2, 3], false);
+    assert_eq!(document.occupied_count(), 3);
+    assert_eq!(document.active_label(), 1);
+    assert!(document.protect_other_labels());
+
+    // Protected paint with label 1 modifies only empty voxel 0.
+    document.begin_stroke(1).unwrap();
+    assert_eq!(document.apply_stroke_indices([0, 1, 2, 3]).unwrap(), 1);
+    assert_eq!(document.finish_stroke(), Some(2));
+    assert_eq!(document.view().occupancy, &[1, 1, 2, 3]);
+
+    // Hide label 2; disable protection; paint label 1 over everything -> relabels 3, skips hidden 2.
+    let mut visible = LabelMask::ALL_NONZERO;
+    visible.remove(2);
+    assert_eq!(document.set_visible_labels(visible), LabelMask::single(2));
+    assert_eq!(shared_values(&document), vec![1, 1, 0, 1]);
+    document.set_protect_other_labels(false);
+
+    document.begin_stroke(1).unwrap();
+    assert_eq!(document.apply_stroke_indices([0, 1, 2, 3]).unwrap(), 1);
+    assert_eq!(document.finish_stroke(), Some(3));
+    assert_eq!(document.view().occupancy, &[1, 1, 2, 1]);
+    assert_eq!(document.occupied_count(), 4);
+
+    // Undo restores exact prior label 3 (not 0) and exact counts.
+    assert_eq!(document.undo(), Some(2));
+    assert_eq!(document.view().occupancy, &[1, 1, 2, 3]);
+    assert_eq!(
+        document
+            .summary()
+            .labels
+            .iter()
+            .find(|entry| entry.id == 3)
+            .unwrap()
+            .voxel_count,
+        1
+    );
+
+    // Redo re-applies relabeling 3 -> 1.
+    assert_eq!(document.redo(), Some(3));
+    assert_eq!(document.view().occupancy, &[1, 1, 2, 1]);
+
+    // Unprotected erase clears visible labels (1) while skipping hidden label 2.
+    document.begin_stroke(0).unwrap();
+    assert_eq!(document.apply_stroke_indices([0, 1, 2, 3]).unwrap(), 3);
+    assert_eq!(document.finish_stroke(), Some(4));
+    assert_eq!(document.view().occupancy, &[0, 0, 2, 0]);
+    assert_eq!(document.occupied_count(), 1);
+    assert_eq!(document.undo(), Some(3));
+    assert_eq!(document.view().occupancy, &[1, 1, 2, 1]);
+    assert_eq!(document.occupied_count(), 4);
+}
+
+#[test]
+fn multilabel_cavity_fill_and_leak_distance_follow_visible_labels() {
+    let dimensions = [5, 5, 5];
+    let mut occupancy = vec![0_u8; 125];
+    for z in 1..=3 {
+        for y in 1..=3 {
+            for x in 1..=3 {
+                if x == 1 || x == 3 || y == 1 || y == 3 || z == 1 || z == 3 {
+                    occupancy[index(dimensions, [x, y, z])] = 3;
+                }
+            }
+        }
+    }
+    // Plug one wall face with label 2 instead of label 3.
+    occupancy[index(dimensions, [1, 2, 2])] = 2;
+    let mut document = make_document(dimensions, occupancy, false);
+    document.set_active_label(3).unwrap();
+
+    // Hide label 2: wall is now open to outside, so cavity fill does nothing and leak reaches center.
+    let mut visible = LabelMask::ALL_NONZERO;
+    visible.remove(2);
+    document.set_visible_labels(visible);
+    let leak_open = document
+        .leak_distance_field(&CancellationToken::default())
+        .unwrap();
+    assert_ne!(
+        leak_open.steps()[index(dimensions, [2, 2, 2])],
+        u16::MAX,
+        "hidden wall must not block leak light"
+    );
+    assert_eq!(
+        document
+            .fill_enclosed_cavities(&CancellationToken::default())
+            .unwrap(),
+        0
+    );
+
+    // Show label 2 again: shell is sealed, cavity fills with active label 3 without touching label 2.
+    document.set_visible_labels(LabelMask::ALL_NONZERO);
+    let leak_sealed = document
+        .leak_distance_field(&CancellationToken::default())
+        .unwrap();
+    assert_eq!(leak_sealed.steps()[index(dimensions, [2, 2, 2])], u16::MAX);
+    assert_eq!(
+        document
+            .fill_enclosed_cavities(&CancellationToken::default())
+            .unwrap(),
+        1
+    );
+    assert_eq!(document.value([2, 2, 2]), Some(3));
+    assert_eq!(document.value([1, 2, 2]), Some(2));
+
+    // Also verify hidden voxels inside a sealed shell are never overwritten.
+    document.undo();
+    let mut inner = document.view().occupancy.to_vec();
+    inner[index(dimensions, [2, 2, 2])] = 5;
+    let mut nested = make_document(dimensions, inner, false);
+    nested.set_active_label(3).unwrap();
+    let mut hide_inner = LabelMask::ALL_NONZERO;
+    hide_inner.remove(5);
+    nested.set_visible_labels(hide_inner);
+    assert_eq!(
+        nested
+            .fill_enclosed_cavities(&CancellationToken::default())
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        nested.value([2, 2, 2]),
+        Some(5),
+        "hidden interior label voxels must never be overwritten by cavity fill"
+    );
+
+    // Filling cavities while the active label itself is hidden must be rejected.
+    let mut hide_active = LabelMask::ALL_NONZERO;
+    hide_active.remove(3);
+    nested.set_visible_labels(hide_active);
+    assert!(
+        nested
+            .fill_enclosed_cavities(&CancellationToken::default())
+            .is_err()
+    );
 }

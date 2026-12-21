@@ -968,3 +968,174 @@ fn wait_for_event(
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+fn write_multilabel_nifti(
+    path: &std::path::Path,
+    dimensions: [u32; 3],
+    voxels: &[u8],
+    caret_xml: Option<&[u8]>,
+) {
+    let mut extension_bytes = Vec::new();
+    let has_ext = if let Some(xml) = caret_xml {
+        let mut payload = xml.to_vec();
+        let rem = (payload.len() + 8) % 16;
+        if rem != 0 {
+            payload.resize(payload.len() + (16 - rem), 0);
+        }
+        let esize = i32::try_from(payload.len() + 8).unwrap();
+        extension_bytes.extend_from_slice(&esize.to_le_bytes());
+        extension_bytes.extend_from_slice(&0_i32.to_le_bytes());
+        extension_bytes.extend_from_slice(&payload);
+        true
+    } else {
+        false
+    };
+    let voxel_offset = 352 + extension_bytes.len();
+    let mut bytes = vec![0_u8; voxel_offset + voxels.len()];
+    bytes[0..4].copy_from_slice(&348_i32.to_le_bytes());
+    let dims = dimensions.map(|axis| i16::try_from(axis).unwrap());
+    for (index, value) in [3_i16, dims[0], dims[1], dims[2]].into_iter().enumerate() {
+        bytes[40 + index * 2..42 + index * 2].copy_from_slice(&value.to_le_bytes());
+    }
+    for index in 4..8 {
+        bytes[40 + index * 2..42 + index * 2].copy_from_slice(&1_i16.to_le_bytes());
+    }
+    bytes[70..72].copy_from_slice(&2_i16.to_le_bytes());
+    bytes[72..74].copy_from_slice(&8_i16.to_le_bytes());
+    for index in 1..=3 {
+        bytes[76 + index * 4..80 + index * 4].copy_from_slice(&0.4_f32.to_le_bytes());
+    }
+    bytes[108..112].copy_from_slice(&(voxel_offset as f32).to_le_bytes());
+    bytes[112..116].copy_from_slice(&1.0_f32.to_le_bytes());
+    bytes[123] = 2;
+    bytes[344..348].copy_from_slice(b"n+1\0");
+    if has_ext {
+        bytes[348] = 1;
+        bytes[352..voxel_offset].copy_from_slice(&extension_bytes);
+    }
+    bytes[voxel_offset..].copy_from_slice(voxels);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn multilabel_nifti_supports_visibility_protection_add_label_and_save_roundtrip() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("cranio.nii");
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CaretExtension><VolumeInformation Index="0"><LabelTable><Label Key="1" Red="1" Green="1" Blue="1" Alpha="1"><![CDATA[mandible]]></Label><Label Key="3" Red="1" Green="1" Blue="1" Alpha="1"><![CDATA[skull]]></Label></LabelTable></VolumeInformation></CaretExtension>"#;
+    write_multilabel_nifti(&source, [4, 1, 1], &[0, 1, 3, 0], Some(xml));
+
+    let engine = EngineHandle::spawn(egui::Context::default());
+    engine.start_load(source).unwrap();
+    let replaced = wait_for_event(&engine, |event| {
+        matches!(event, EngineEvent::DocumentReplaced { .. })
+    });
+    let EngineEvent::DocumentReplaced { epoch, summary, .. } = replaced else {
+        unreachable!()
+    };
+    assert!(!summary.normalized_non_binary);
+    assert!(!summary.is_dirty());
+    assert!(summary.is_multilabel);
+    assert_eq!(summary.active_label, 1);
+    assert!(summary.protect_other_labels);
+    assert_eq!(summary.labels.len(), 2);
+    assert_eq!(summary.labels[0].name, "mandible");
+    assert_eq!(summary.labels[1].name, "skull");
+    assert_ne!(summary.labels[0].color, summary.labels[1].color);
+
+    // Hide label 3: does not bump revision or mark dirty, emits MeshInvalidated.
+    let mut visible = voxel_ink::LabelMask::ALL_NONZERO;
+    visible.remove(3);
+    engine
+        .send(EngineCommand::SetVisibleLabels(visible))
+        .unwrap();
+    let vis_summary = wait_for_event(&engine, |event| {
+        matches!(
+            event,
+            EngineEvent::Summary { epoch: event_epoch, summary }
+                if *event_epoch == epoch
+                    && summary.labels.iter().any(|entry| entry.id == 3 && !entry.visible)
+        )
+    });
+    let EngineEvent::Summary { summary, .. } = vis_summary else {
+        unreachable!()
+    };
+    assert_eq!(summary.revision, 1);
+    assert!(!summary.is_dirty());
+    wait_for_event(&engine, |event| {
+        matches!(
+            event,
+            EngineEvent::MeshInvalidated {
+                epoch: event_epoch,
+                revision: 1,
+                ..
+            } if *event_epoch == epoch
+        )
+    });
+
+    // Add label 4 ("implant"), select it automatically, paint voxel 3, and save as a new NIfTI.
+    engine
+        .send(EngineCommand::AddLabel {
+            id: Some(4),
+            name: "implant".into(),
+        })
+        .unwrap();
+    let added_summary = wait_for_event(&engine, |event| {
+        matches!(
+            event,
+            EngineEvent::Summary { epoch: event_epoch, summary }
+                if *event_epoch == epoch && summary.active_label == 4
+        )
+    });
+    let EngineEvent::Summary { summary, .. } = added_summary else {
+        unreachable!()
+    };
+    assert!(summary.is_dirty());
+    assert!(
+        summary
+            .labels
+            .iter()
+            .any(|entry| entry.id == 4 && entry.name == "implant")
+    );
+
+    engine
+        .send(EngineCommand::BeginStroke {
+            edit_id: 1,
+            tool: Tool::Paint,
+            spec: one_voxel_brush(),
+            space: StrokeSpace::Slice(SliceAxis::Axial),
+            initial_sample: PointerSample::Slice {
+                axis: SliceAxis::Axial,
+                voxel: [3, 0, 0],
+            },
+            cancel: CancellationToken::default(),
+        })
+        .unwrap();
+    engine
+        .send(EngineCommand::EndStroke {
+            edit_id: 1,
+            disposition: StrokeDisposition::Complete { final_sample: None },
+        })
+        .unwrap();
+    wait_for_summary(&engine, epoch, 2);
+
+    let destination = directory.path().join("cranio-saved.nii");
+    let save_job = engine
+        .start_save(destination.clone(), voxel_ink::io::SaveMode::SaveAs)
+        .unwrap();
+    wait_for_event(
+        &engine,
+        |event| matches!(event, EngineEvent::Saved { job_id, .. } if *job_id == save_job),
+    );
+
+    let loaded = voxel_ink::io::load_path(&destination, &CancellationToken::default()).unwrap();
+    assert_eq!(loaded.decoded.occupancy, [0, 1, 3, 4]);
+    assert!(!loaded.decoded.normalized_non_binary);
+    assert!(
+        loaded
+            .decoded
+            .labels
+            .iter()
+            .any(|label| label.id == 4 && label.name.as_deref() == Some("implant"))
+    );
+}

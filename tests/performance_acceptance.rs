@@ -253,3 +253,84 @@ fn local_craniofacial_nifti_loads_when_available() {
     assert_eq!(document.occupied_count(), 5_816_486);
     assert!(document.summary().can_undo);
 }
+
+#[test]
+fn local_multilabel_nifti_round_trips_when_available() {
+    if !enabled() {
+        return;
+    }
+    let Some(path) = std::env::var_os("VOXEL_INK_MULTILABEL_NIFTI") else {
+        eprintln!("VOXEL_INK_MULTILABEL_NIFTI is unset; skipping local multilabel dataset");
+        return;
+    };
+    let path = Path::new(&path);
+    let cancel = CancellationToken::default();
+    let started = Instant::now();
+    let loaded = load_path(path, &cancel).unwrap();
+    let decoded = loaded.decoded;
+    assert!(
+        !decoded.normalized_non_binary,
+        "multilabel integer NIfTI must not be binary-normalized"
+    );
+    let original_voxels = decoded.occupancy.clone();
+    let original_geometry = decoded.geometry.clone();
+    let original_labels = decoded.labels.clone();
+    let mut document = VolumeDocument::new_with_labels(
+        decoded.geometry,
+        decoded.occupancy,
+        loaded.identity,
+        decoded.source_variant,
+        decoded.save_state,
+        decoded.normalized_non_binary,
+        &decoded.labels,
+    )
+    .unwrap();
+    let summary = document.summary();
+    eprintln!(
+        "local multilabel NIfTI {:?}: {:?}, {} occupied across {} labels",
+        started.elapsed(),
+        summary.dimensions,
+        summary.occupied_count,
+        summary.labels.len()
+    );
+    for entry in &summary.labels {
+        eprintln!(
+            "  label {}: {} ({} voxels, rgb={:?})",
+            entry.id, entry.name, entry.voxel_count, entry.color
+        );
+    }
+    assert!(summary.is_multilabel);
+    assert!(!summary.is_dirty());
+
+    // Toggle visibility of the first label and verify fast SharedOccupancy rebuild & chunk invalidation.
+    let first_id = summary.labels[0].id;
+    let mut hidden = voxel_ink::LabelMask::ALL_NONZERO;
+    hidden.remove(first_id);
+    let vis_started = Instant::now();
+    let changed = document.set_visible_labels(hidden);
+    let invalidated = voxel_ink::mesh::invalidated_chunks_for_label_mask(
+        document.geometry().dimensions,
+        document.view().occupancy,
+        changed,
+    );
+    eprintln!(
+        "toggled visibility of label {first_id} in {:?}: {} chunks invalidated",
+        vis_started.elapsed(),
+        invalidated.len()
+    );
+    assert!(!invalidated.is_empty());
+    document.set_visible_labels(voxel_ink::LabelMask::ALL_NONZERO);
+
+    // Save a copy and reload to confirm lossless round-trip of voxels, affine, and CaretExtension labels.
+    let directory = tempdir().unwrap();
+    let copy_path = directory.path().join("multilabel-roundtrip.nii.gz");
+    let save_started = Instant::now();
+    voxel_ink::io::save_document(&document, &copy_path, SaveMode::Copy, &cancel).unwrap();
+    eprintln!("saved multilabel copy in {:?}", save_started.elapsed());
+
+    let reloaded = load_path(&copy_path, &cancel).unwrap();
+    assert!(!reloaded.decoded.normalized_non_binary);
+    assert_eq!(reloaded.decoded.geometry, original_geometry);
+    assert_eq!(reloaded.decoded.labels, original_labels);
+    assert_eq!(reloaded.decoded.occupancy, original_voxels);
+}

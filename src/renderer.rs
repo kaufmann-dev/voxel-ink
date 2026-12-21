@@ -14,6 +14,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     brush::{Ray, SegmentSweep, segment_surface_hit_with_occupancy},
+    labels::BINARY_MATERIAL_LINEAR,
     mesh::{
         CHUNK_SIZE, ChunkCoord, CompactQuad, MeshJobTag, MeshUpdatePriority, PackedLeakDistance,
         pack_leak_distances,
@@ -42,6 +43,12 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 
+struct LabelPalette {
+    colors: array<vec4<f32>, 256>,
+};
+
+@group(0) @binding(1) var<uniform> label_palette: LabelPalette;
+
 // Snorm16x4 exposes the connected 0..32767 step range as 0.0..1.0.
 // Restore the integer magnitude before converting steps to physical distance.
 const LEAK_DISTANCE_SNORM_STEP_RANGE: f32 = 32767.0;
@@ -55,6 +62,7 @@ struct VertexOutput {
     @location(4) @interpolate(flat) face_axis: u32,
     @location(5) leak_distance: f32,
     @location(6) @interpolate(flat) view_geometric_normal: vec3<f32>,
+    @location(7) @interpolate(flat) label_color: vec3<f32>,
 };
 
 fn octahedral_sign_not_zero(value: f32) -> f32 {
@@ -81,6 +89,7 @@ fn expand_vertex(
     vertex_index: u32,
     origin: vec3<u32>,
     packed: u32,
+    label: u32,
     corner_leak_distances: vec4<f32>,
 ) -> VertexOutput {
     let u_length = f32((packed & 31u) + 1u);
@@ -142,6 +151,7 @@ fn expand_vertex(
     output.index_position = index_position;
     output.face_axis = axis;
     output.leak_distance = corner_leak_distances[corner];
+    output.label_color = label_palette.colors[label & 255u].rgb;
     return output;
 }
 
@@ -150,8 +160,9 @@ fn vertex_main(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) origin: vec3<u32>,
     @location(1) packed: u32,
+    @location(3) label: u32,
 ) -> VertexOutput {
-    return expand_vertex(vertex_index, origin, packed, vec4<f32>(-1.0));
+    return expand_vertex(vertex_index, origin, packed, label, vec4<f32>(-1.0));
 }
 
 @vertex
@@ -159,9 +170,10 @@ fn leak_vertex_main(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) origin: vec3<u32>,
     @location(1) packed: u32,
+    @location(3) label: u32,
     @location(2) corner_leak_distances: vec4<f32>,
 ) -> VertexOutput {
-    return expand_vertex(vertex_index, origin, packed, corner_leak_distances);
+    return expand_vertex(vertex_index, origin, packed, label, corner_leak_distances);
 }
 
 fn voxel_seam(coordinate: f32) -> f32 {
@@ -243,7 +255,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let depth_factor = mix(1.0, 0.62, normalized_scene_depth);
     let voxel_ao_factor = mix(1.0, 0.76, clamp(input.corner_occlusion / 3.0, 0.0, 1.0));
     let lighting = base_lighting * depth_factor * surface_factor * voxel_ao_factor;
-    var lit_color = uniforms.material_color.rgb * lighting;
+    var lit_color = input.label_color * lighting;
     if (uniforms.leak_light != 0u) {
         let connected = input.leak_distance >= 0.0;
         let physical_distance = max(input.leak_distance, 0.0) * LEAK_DISTANCE_SNORM_STEP_RANGE
@@ -281,8 +293,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
 const LEAK_DISTANCE_COMPUTE_SHADER: &str = r#"
 struct CompactQuad {
-    origin: vec3<u32>,
+    origin_x: u32,
+    origin_y: u32,
+    origin_z: u32,
     packed: u32,
+    label: u32,
 };
 
 struct LeakComputeParams {
@@ -309,7 +324,8 @@ fn sample_corner(
     axis: u32,
     corner: u32,
 ) -> u32 {
-    let local_origin = quad.origin - params.chunk_origin_and_count.xyz;
+    let quad_origin = vec3<u32>(quad.origin_x, quad.origin_y, quad.origin_z);
+    let local_origin = quad_origin - params.chunk_origin_and_count.xyz;
     let positive = ((quad.packed >> 12u) & 1u) != 0u;
     let u_length = (quad.packed & 31u) + 1u;
     let v_length = ((quad.packed >> 5u) & 31u) + 1u;
@@ -958,6 +974,7 @@ struct SceneState {
     voxel_seams: bool,
     leak_light: bool,
     leak_half_distance: f32,
+    label_palette: [[f32; 4]; 256],
     aspect: f32,
     updates: VecDeque<SceneUpdate>,
 }
@@ -998,6 +1015,7 @@ impl Default for SceneState {
             voxel_seams: true,
             leak_light: false,
             leak_half_distance: 1.0,
+            label_palette: [BINARY_MATERIAL_LINEAR; 256],
             aspect: 1.0,
             updates: VecDeque::new(),
         }
@@ -1255,6 +1273,16 @@ impl SceneBridge {
             self.request_repaint();
         }
         changed
+    }
+
+    pub fn set_label_palette(&self, palette: [[f32; 4]; 256]) {
+        let mut state = self.state.lock().expect("3D scene state poisoned");
+        if state.label_palette == palette {
+            return;
+        }
+        state.label_palette = palette;
+        drop(state);
+        self.request_repaint();
     }
 
     #[must_use]
@@ -1951,6 +1979,7 @@ fn reset_document_navigation(state: &mut SceneState) {
     state.orbit = OrbitCameraState::default();
     state.fly = None;
     state.leak_light = false;
+    state.label_palette = [BINARY_MATERIAL_LINEAR; 256];
 }
 
 pub struct VolumePaintCallback {
@@ -1994,11 +2023,12 @@ impl CallbackTrait for VolumePaintCallback {
         let renderer = resources
             .get_mut::<GpuVolumeRenderer>()
             .expect("renderer was inserted above");
-        let (updates, uniforms, has_more_updates, has_pending_geometry_updates) = {
+        let (updates, uniforms, label_palette, has_more_updates, has_pending_geometry_updates) = {
             let mut state = self.scene.state.lock().expect("3D scene state poisoned");
             let updates: [Option<SceneUpdate>; MAX_GPU_UPDATES_PER_FRAME] =
                 std::array::from_fn(|_| state.updates.pop_front());
             let uniforms = scene_uniforms(&state);
+            let label_palette = state.label_palette;
             let has_pending_geometry_updates = state.updates.iter().any(|update| {
                 matches!(
                     update,
@@ -2011,6 +2041,7 @@ impl CallbackTrait for VolumePaintCallback {
             (
                 updates,
                 uniforms,
+                label_palette,
                 !state.updates.is_empty(),
                 has_pending_geometry_updates,
             )
@@ -2040,6 +2071,14 @@ impl CallbackTrait for VolumePaintCallback {
         if renderer.uniforms != uniforms {
             queue.write_buffer(&renderer.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             renderer.uniforms = uniforms;
+        }
+        if renderer.label_palette != label_palette {
+            queue.write_buffer(
+                &renderer.palette_buffer,
+                0,
+                bytemuck::cast_slice(&label_palette),
+            );
+            renderer.label_palette = label_palette;
         }
         if (has_more_updates || leak_preparation_pending || leak_readiness_changed)
             && let Some(context) = self
@@ -2157,6 +2196,8 @@ struct GpuVolumeRenderer {
     highlight_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     uniforms: Uniforms,
+    palette_buffer: wgpu::Buffer,
+    label_palette: [[f32; 4]; 256],
     bind_group: wgpu::BindGroup,
     leak_compute: Option<GpuLeakCompute>,
     chunks: HashMap<ChunkCoord, GpuChunk>,
@@ -2168,6 +2209,7 @@ struct GpuVolumeRenderer {
     revision: u64,
     dimensions: [u32; 3],
     affine: Matrix4,
+    leak_distance_stale: bool,
     leak_distance_field: Option<TaggedLeakDistanceField>,
     leak_distance_pending: VecDeque<ChunkCoord>,
     leak_distance_pending_set: HashSet<ChunkCoord>,
@@ -2192,26 +2234,50 @@ impl GpuVolumeRenderer {
             contents: bytemuck::bytes_of(&uniforms),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let label_palette = [BINARY_MATERIAL_LINEAR; 256];
+        let palette_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("VoxelInk label color palette"),
+            contents: bytemuck::cast_slice(&label_palette),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("VoxelInk volume bind group layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("VoxelInk volume bind group"),
             layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: palette_buffer.as_entire_binding(),
+                },
+            ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("VoxelInk volume pipeline layout"),
@@ -2281,6 +2347,11 @@ impl GpuVolumeRenderer {
                             offset: 12,
                             shader_location: 1,
                         },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32,
+                            offset: 16,
+                            shader_location: 3,
+                        },
                     ],
                 }],
             },
@@ -2329,6 +2400,11 @@ impl GpuVolumeRenderer {
                                 format: wgpu::VertexFormat::Uint32,
                                 offset: 12,
                                 shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Uint32,
+                                offset: 16,
+                                shader_location: 3,
                             },
                         ],
                     },
@@ -2491,6 +2567,8 @@ impl GpuVolumeRenderer {
             highlight_pipeline,
             uniform_buffer,
             uniforms,
+            palette_buffer,
+            label_palette,
             bind_group,
             leak_compute,
             chunks: HashMap::new(),
@@ -2502,6 +2580,7 @@ impl GpuVolumeRenderer {
             revision: 0,
             dimensions: [1; 3],
             affine: SceneState::default().affine,
+            leak_distance_stale: false,
             leak_distance_field: None,
             leak_distance_pending: VecDeque::new(),
             leak_distance_pending_set: HashSet::new(),
@@ -2528,10 +2607,12 @@ impl GpuVolumeRenderer {
                 self.revision = revision;
                 self.dimensions = dimensions;
                 self.affine = affine;
+                self.leak_distance_stale = false;
                 self.clear_leak_distance_field();
             }
             SceneUpdate::Invalidate { revision } => {
                 self.revision = revision;
+                self.leak_distance_stale = true;
                 self.clear_highlight();
                 self.clear_pending_leak_distance_field();
             }
@@ -2556,8 +2637,9 @@ impl GpuVolumeRenderer {
                 }
                 let instances = quads.len() as u32;
                 let contents = bytemuck::cast_slice(&quads);
+                let padded_bytes = (contents.len() as u64).div_ceil(16) * 16;
                 if let Some(chunk) = self.chunks.get_mut(&tag.chunk)
-                    && can_reuse_chunk_buffer(chunk.buffer.size(), contents.len() as u64)
+                    && can_reuse_chunk_buffer(chunk.buffer.size(), padded_bytes)
                 {
                     queue.write_buffer(&chunk.buffer, 0, contents);
                     chunk.leak_distance = None;
@@ -2576,11 +2658,13 @@ impl GpuVolumeRenderer {
                 if self.leak_compute.is_some() {
                     usage |= wgpu::BufferUsages::STORAGE;
                 }
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("VoxelInk chunk quad instances"),
-                    contents,
+                    size: padded_bytes,
                     usage,
+                    mapped_at_creation: false,
                 });
+                queue.write_buffer(&buffer, 0, contents);
                 let retained_quads = self.leak_compute.is_none().then_some(quads);
                 let previous_visibility = self
                     .chunks
@@ -2736,9 +2820,11 @@ impl GpuVolumeRenderer {
     }
 
     fn leak_distance_ready(&self) -> bool {
-        self.leak_distance_field
-            .as_ref()
-            .is_some_and(|field| field.revision == self.revision)
+        !self.leak_distance_stale
+            && self
+                .leak_distance_field
+                .as_ref()
+                .is_some_and(|field| field.revision == self.revision)
             && self.leak_distance_pending_set.is_empty()
             && self
                 .chunks
@@ -2765,6 +2851,7 @@ impl GpuVolumeRenderer {
             return;
         }
         self.leak_distance_field = self.pending_leak_distance_field.take();
+        self.leak_distance_stale = false;
         self.leak_distance_pending.clear();
         self.leak_distance_pending_set.clear();
         for chunk in self.chunks.values_mut() {
@@ -3429,7 +3516,12 @@ mod tests {
         occupancy: &[u8],
     ) -> SharedOccupancy {
         let geometry = VolumeGeometry::new(dimensions, affine, SpatialUnits::Unknown).unwrap();
-        let (occupancy, _) = SharedOccupancy::from_binary(dimensions, occupancy).unwrap();
+        let (occupancy, _, _) = SharedOccupancy::from_voxels(
+            dimensions,
+            occupancy,
+            crate::labels::LabelMask::ALL_NONZERO,
+        )
+        .unwrap();
         bridge.reset(
             epoch,
             revision,
@@ -3701,6 +3793,7 @@ mod tests {
                 &[0; 8],
                 [2; 3],
                 &[1.0; 3],
+                crate::labels::LabelMask::ALL_NONZERO,
                 &crate::cancel::CancellationToken::default(),
             )
             .unwrap(),
@@ -3752,7 +3845,7 @@ mod tests {
         assert!(SHADER.contains("if (uniforms.leak_light != 0u)"));
         assert!(SHADER.contains("exp2(-physical_distance / half_distance)"));
         assert!(SHADER.contains("input.leak_distance >= 0.0"));
-        assert_eq!(size_of::<CompactQuad>(), 16);
+        assert_eq!(size_of::<CompactQuad>(), 20);
         assert_eq!(size_of::<PackedLeakDistance>(), 8);
     }
 
@@ -4833,7 +4926,9 @@ mod tests {
         for y in 0..dimensions[1] {
             bytes[linear_index(dimensions, [2, y, 2]).unwrap() as usize] = 1;
         }
-        let (occupancy, _) = SharedOccupancy::from_binary(dimensions, &bytes).unwrap();
+        let (occupancy, _, _) =
+            SharedOccupancy::from_voxels(dimensions, &bytes, crate::labels::LabelMask::ALL_NONZERO)
+                .unwrap();
         let occupancy = occupancy.try_read().unwrap();
         let start_index = [0.0, 1.0, 2.0];
         let displacement_index = [4.0, 2.0, 0.0];
@@ -4881,7 +4976,12 @@ mod tests {
     fn fly_collision_keeps_empty_and_outside_paths_free_and_bounds_extreme_traversal() {
         let identity = SceneState::default().affine;
         let dimensions = [8, 1, 1];
-        let (occupancy, _) = SharedOccupancy::from_binary(dimensions, &[0; 8]).unwrap();
+        let (occupancy, _, _) = SharedOccupancy::from_voxels(
+            dimensions,
+            &[0; 8],
+            crate::labels::LabelMask::ALL_NONZERO,
+        )
+        .unwrap();
         let occupancy = occupancy.try_read().unwrap();
         assert_vec3_close(
             resolve_fly_collision(
@@ -4911,8 +5011,12 @@ mod tests {
 
         let long_dimensions = [70_000, 1, 1];
         let long_bytes = vec![0; long_dimensions[0] as usize];
-        let (long_occupancy, _) =
-            SharedOccupancy::from_binary(long_dimensions, &long_bytes).unwrap();
+        let (long_occupancy, _, _) = SharedOccupancy::from_voxels(
+            long_dimensions,
+            &long_bytes,
+            crate::labels::LabelMask::ALL_NONZERO,
+        )
+        .unwrap();
         let long_occupancy = long_occupancy.try_read().unwrap();
         assert_eq!(
             resolve_fly_collision(
@@ -6750,6 +6854,7 @@ mod tests {
                 &occupancy,
                 dimensions,
                 &[1.0; 3],
+                crate::labels::LabelMask::ALL_NONZERO,
                 &crate::cancel::CancellationToken::default(),
             )
             .unwrap(),
@@ -7066,5 +7171,231 @@ mod tests {
             "quarter-brightness must be purple, got {quarter_brightness:?}"
         );
         assert_eq!(sealed, [0; 3], "a sealed surface must remain #000000");
+    }
+
+    #[test]
+    fn headless_software_vulkan_multilabel_quads_render_distinct_palette_colors() {
+        if std::env::var_os("VOXEL_INK_REQUIRE_SOFTWARE_VULKAN").is_none() {
+            eprintln!("set VOXEL_INK_REQUIRE_SOFTWARE_VULKAN=1 to exercise Mesa Vulkan");
+            return;
+        }
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: true,
+            compatible_surface: None,
+        }))
+        .expect("Mesa software Vulkan adapter must be available");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("software Vulkan device must initialize");
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 64;
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut renderer = GpuVolumeRenderer::new(&device, format, false);
+
+        let mut palette = [BINARY_MATERIAL_LINEAR; 256];
+        palette[1] = crate::labels::srgb_to_linear_rgba([235, 64, 52]);
+        palette[2] = crate::labels::srgb_to_linear_rgba([52, 130, 235]);
+        queue.write_buffer(&renderer.palette_buffer, 0, bytemuck::cast_slice(&palette));
+        renderer.label_palette = palette;
+
+        let index_to_world = Mat4::from_scale_rotation_translation(
+            Vec3::new(0.8, 0.8, 0.25),
+            glam::Quat::IDENTITY,
+            Vec3::new(-0.4, 0.0, 0.5),
+        );
+        let world_to_view = Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0));
+        let uniforms = Uniforms {
+            view_projection: Mat4::IDENTITY.to_cols_array_2d(),
+            index_to_world: index_to_world.to_cols_array_2d(),
+            world_to_view: world_to_view.to_cols_array_2d(),
+            index_normal_to_view: normal_matrix(world_to_view * index_to_world).to_cols_array_2d(),
+            near_surface_depth: 1.0,
+            inverse_scene_depth_span: 0.2,
+            voxel_seams: 0,
+            leak_light: 0,
+            ..Uniforms::default()
+        };
+        queue.write_buffer(&renderer.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        renderer.uniforms = uniforms;
+        renderer.apply_update(
+            &device,
+            &queue,
+            SceneUpdate::Reset {
+                epoch: 1,
+                revision: 1,
+                dimensions: [2, 1, 1],
+                affine: SceneState::default().affine,
+            },
+        );
+        renderer.apply_update(
+            &device,
+            &queue,
+            SceneUpdate::Chunk {
+                tag: MeshJobTag {
+                    document_epoch: 1,
+                    revision: 1,
+                    chunk_generation: 1,
+                    edit_generation: 0,
+                    chunk: ChunkCoord::new(0, 0, 0),
+                },
+                quads: vec![
+                    CompactQuad::new_with_label(
+                        [0, 0, 1],
+                        1,
+                        1,
+                        crate::mesh::FaceAxis::Z,
+                        true,
+                        [0; 4],
+                        1,
+                    )
+                    .unwrap(),
+                    CompactQuad::new_with_label(
+                        [1, 0, 1],
+                        1,
+                        1,
+                        crate::mesh::FaceAxis::Z,
+                        true,
+                        [0; 4],
+                        2,
+                    )
+                    .unwrap(),
+                ],
+                priority: MeshUpdatePriority::Live,
+            },
+        );
+
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("multilabel test color"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let resolve = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("multilabel test resolve"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("multilabel test depth"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let bytes_per_row = (WIDTH * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("multilabel readback"),
+            size: u64::from(bytes_per_row * HEIGHT),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let resolve_view = resolve.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("multilabel pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: Some(&resolve_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&renderer.pipeline);
+            pass.set_bind_group(0, &renderer.bind_group, &[]);
+            for chunk in renderer.chunks.values() {
+                pass.set_vertex_buffer(0, chunk.buffer.slice(..));
+                pass.draw(0..6, 0..chunk.instances);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            resolve.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let slice = output.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .expect("multilabel render must complete");
+        receiver.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range();
+        let sample_rgb = |x: u32| {
+            let pixel = ((HEIGHT / 2 * bytes_per_row) + x * 4) as usize;
+            [pixels[pixel + 2], pixels[pixel + 1], pixels[pixel]]
+        };
+        let left = sample_rgb(WIDTH / 4);
+        let right = sample_rgb(WIDTH * 3 / 4);
+        assert!(
+            left[0] > left[2] + 50,
+            "label 1 should render predominantly red, got {left:?}"
+        );
+        assert!(
+            right[2] > right[0] + 50,
+            "label 2 should render predominantly blue, got {right:?}"
+        );
     }
 }

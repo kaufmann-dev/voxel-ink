@@ -19,14 +19,16 @@ use crate::{
     },
     cancel::CancellationToken,
     io::{SaveMode, load_path, save_document},
+    labels::LabelMask,
     mesh::{
         ChunkCoord, ChunkInput, CompactQuad, MeshBudgetError, MeshJobTag, MeshMemoryBudget,
         MeshUpdatePriority, TaggedChunkMesh, bounded_mesh_queue, chunk_grid,
-        invalidated_chunks_for_index_spans, invalidated_chunks_for_indices, mesh_chunk,
+        invalidated_chunks_for_index_spans, invalidated_chunks_for_indices,
+        invalidated_chunks_for_label_mask, mesh_chunk,
     },
     volume::{
         ChangedVoxels, DocumentSummary, LeakDistanceField, Matrix4, SharedOccupancy, SliceAxis,
-        SliceImage, Tool, VolumeDocument, compute_leak_distance, linear_index,
+        SliceImage, Tool, VolumeDocument, can_modify_voxel, compute_leak_distance, linear_index,
     },
 };
 
@@ -154,6 +156,13 @@ pub enum EngineCommand {
     RebuildPreview,
     ConfigureLeakLight {
         enabled: bool,
+    },
+    SetActiveLabel(u8),
+    SetVisibleLabels(LabelMask),
+    SetProtectOtherLabels(bool),
+    AddLabel {
+        id: Option<u8>,
+        name: String,
     },
     Shutdown,
 }
@@ -683,10 +692,11 @@ struct EngineState {
     mesh_cancel: CancellationToken,
     mesh_background_cancel: CancellationToken,
     preview_too_complex: bool,
+    visibility_generation: u64,
     leak_light_generation: u64,
     leak_light_cancel: CancellationToken,
-    leak_light_compute_revision: Option<u64>,
-    leak_distance_field: Option<(u64, Arc<LeakDistanceField>)>,
+    leak_light_compute_key: Option<(u64, u64)>,
+    leak_distance_field: Option<(u64, u64, Arc<LeakDistanceField>)>,
     leak_light_recompute_at: Option<Instant>,
     pending_live_mesh_chunks: VecDeque<(MeshJobTag, Vec<CompactQuad>)>,
     pending_background_mesh_chunks: VecDeque<(MeshJobTag, Vec<CompactQuad>)>,
@@ -744,9 +754,10 @@ impl EngineState {
             mesh_cancel: CancellationToken::default(),
             mesh_background_cancel: CancellationToken::default(),
             preview_too_complex: false,
+            visibility_generation: 0,
             leak_light_generation: 0,
             leak_light_cancel: CancellationToken::default(),
-            leak_light_compute_revision: None,
+            leak_light_compute_key: None,
             leak_distance_field: None,
             leak_light_recompute_at: None,
             pending_live_mesh_chunks: VecDeque::new(),
@@ -806,7 +817,7 @@ impl EngineState {
         self.mesh_cancel.cancel();
         self.mesh_background_cancel.cancel();
         self.leak_light_cancel.cancel();
-        self.leak_light_compute_revision = None;
+        self.leak_light_compute_key = None;
         self.leak_light_recompute_at = None;
     }
 
@@ -892,8 +903,92 @@ impl EngineState {
                 }
             }
             EngineCommand::ConfigureLeakLight { enabled } => self.configure_leak_light(enabled),
+            EngineCommand::SetActiveLabel(id) => self.set_active_label(id),
+            EngineCommand::SetVisibleLabels(visible) => self.set_visible_labels(visible),
+            EngineCommand::SetProtectOtherLabels(protect) => self.set_protect_other_labels(protect),
+            EngineCommand::AddLabel { id, name } => self.add_label(id, name),
             EngineCommand::Shutdown => {}
         }
+    }
+
+    fn set_active_label(&mut self, id: u8) {
+        let Some(document) = self.document.as_mut() else {
+            return;
+        };
+        if let Err(error) = document.set_active_label(id) {
+            self.emit_error(None, error);
+            return;
+        }
+        let summary = document.summary();
+        self.emit(EngineEvent::Summary {
+            epoch: self.epoch,
+            summary,
+        });
+    }
+
+    fn set_protect_other_labels(&mut self, protect: bool) {
+        let Some(document) = self.document.as_mut() else {
+            return;
+        };
+        document.set_protect_other_labels(protect);
+        let summary = document.summary();
+        self.emit(EngineEvent::Summary {
+            epoch: self.epoch,
+            summary,
+        });
+    }
+
+    fn set_visible_labels(&mut self, visible: LabelMask) {
+        if self.stroke.is_some() || self.mesh_recovery_edit.is_some() {
+            return;
+        }
+        let Some(document) = self.document.as_mut() else {
+            return;
+        };
+        let changed = document.set_visible_labels(visible);
+        if changed.is_empty() {
+            return;
+        }
+        let revision = document.revision();
+        let summary = document.summary();
+        let invalidated = invalidated_chunks_for_label_mask(
+            document.geometry().dimensions,
+            document.view().occupancy,
+            changed,
+        );
+        self.emit(EngineEvent::Summary {
+            epoch: self.epoch,
+            summary,
+        });
+        if !invalidated.is_empty() {
+            self.visibility_generation = self.visibility_generation.saturating_add(1);
+            self.restart_mesh_after_change(invalidated, revision);
+        }
+    }
+
+    fn add_label(&mut self, id: Option<u8>, name: String) {
+        if self.stroke.is_some() || self.mesh_recovery_edit.is_some() {
+            self.emit_error(
+                None,
+                AppError::InvalidDimensions(
+                    "a new label cannot be added during an active edit".into(),
+                ),
+            );
+            return;
+        }
+        let Some(document) = self.document.as_mut() else {
+            self.emit_error(None, AppError::NoDocument);
+            return;
+        };
+        if let Err(error) = document.add_label(id, &name) {
+            self.emit_error(None, error);
+            return;
+        }
+        let summary = document.summary();
+        self.emit(EngineEvent::Summary {
+            epoch: self.epoch,
+            summary,
+        });
     }
 
     fn configure_leak_light(&mut self, enabled: bool) {
@@ -901,16 +996,19 @@ impl EngineState {
             self.emit_leak_light_status(LeakLightStatus::Off);
             return;
         }
-        let revision = self.document.as_ref().map(VolumeDocument::revision);
-        if let Some((cached_revision, field)) = self.leak_distance_field.clone()
-            && Some(cached_revision) == revision
+        let key = self
+            .document
+            .as_ref()
+            .map(|document| (document.revision(), self.visibility_generation));
+        if let Some((cached_revision, cached_vis, field)) = self.leak_distance_field.clone()
+            && Some((cached_revision, cached_vis)) == key
         {
             self.emit_leak_light_status(LeakLightStatus::Ready {
                 degraded: field.degraded(),
             });
             return;
         }
-        if self.leak_light_compute_revision == revision || self.leak_light_recompute_at.is_some() {
+        if self.leak_light_compute_key == key || self.leak_light_recompute_at.is_some() {
             self.emit_leak_light_status(LeakLightStatus::Computing);
             return;
         }
@@ -929,13 +1027,15 @@ impl EngineState {
         let generation = self.leak_light_generation;
         let epoch = self.epoch;
         let revision = document.revision();
-        self.leak_light_compute_revision = Some(revision);
+        let visibility_generation = self.visibility_generation;
+        self.leak_light_compute_key = Some((revision, visibility_generation));
         let dimensions = document.geometry().dimensions;
         let spacing = document.geometry().spacing;
+        let visible_labels = document.visible_labels();
         let mut occupancy = Vec::new();
         let source = document.view().occupancy;
         if occupancy.try_reserve_exact(source.len()).is_err() {
-            self.leak_light_compute_revision = None;
+            self.leak_light_compute_key = None;
             self.emit_error(
                 None,
                 AppError::Allocation {
@@ -950,7 +1050,8 @@ impl EngineState {
         let sender = self.leak_light_tx.clone();
         self.emit_leak_light_status(LeakLightStatus::Computing);
         rayon::spawn(move || {
-            let result = compute_leak_distance(&occupancy, dimensions, &spacing, &cancel);
+            let result =
+                compute_leak_distance(&occupancy, dimensions, &spacing, visible_labels, &cancel);
             let _ = sender.send((epoch, revision, generation, result));
         });
     }
@@ -975,11 +1076,12 @@ impl EngineState {
         {
             return;
         }
-        self.leak_light_compute_revision = None;
+        self.leak_light_compute_key = None;
         match result {
             Ok(field) => {
                 let field = Arc::new(field);
-                self.leak_distance_field = Some((revision, Arc::clone(&field)));
+                self.leak_distance_field =
+                    Some((revision, self.visibility_generation, Arc::clone(&field)));
                 self.publish_leak_distance_field(field);
             }
             Err(AppError::Cancelled) => {}
@@ -1024,13 +1126,14 @@ impl EngineState {
         });
         let result = load_path(&path, &cancel).and_then(|loaded| {
             let decoded = loaded.decoded;
-            VolumeDocument::new(
+            VolumeDocument::new_with_labels(
                 decoded.geometry,
                 decoded.occupancy,
                 loaded.identity,
                 decoded.source_variant,
                 decoded.save_state,
                 decoded.normalized_non_binary,
+                &decoded.labels,
             )
         });
         match result {
@@ -1047,7 +1150,8 @@ impl EngineState {
                 self.mesh_cancel.cancel();
                 self.mesh_background_cancel.cancel();
                 self.leak_light_cancel.cancel();
-                self.leak_light_compute_revision = None;
+                self.leak_light_compute_key = None;
+                self.visibility_generation = 0;
                 self.epoch = self.epoch.saturating_add(1);
                 self.document = Some(document);
                 self.stroke = None;
@@ -1191,7 +1295,8 @@ impl EngineState {
         self.mesh_cancel.cancel();
         self.mesh_background_cancel.cancel();
         self.leak_light_cancel.cancel();
-        self.leak_light_compute_revision = None;
+        self.leak_light_compute_key = None;
+        self.visibility_generation = 0;
         self.document = None;
         self.leak_distance_field = None;
         self.leak_light_recompute_at = None;
@@ -1282,7 +1387,8 @@ impl EngineState {
             self.emit_edit_finished(edit_id, EditOutcome::Rejected);
             return;
         };
-        if let Some(value) = edit_value(tool)
+        let active_label = document.active_label();
+        if let Some(value) = edit_value(tool, active_label)
             && let Err(error) = document.begin_stroke(value)
         {
             self.emit_error(None, error);
@@ -1672,7 +1778,8 @@ impl EngineState {
         }
         let replaced_coordinates = changed_coordinate_mask(previous_cursor, end);
         let mut patch_tiles = HashSet::new();
-        if let Err(error) = document.begin_stroke(1).and_then(|()| {
+        let bridge_label = document.active_label();
+        if let Err(error) = document.begin_stroke(bridge_label).and_then(|()| {
             document.apply_stroke_indices(candidates.iter().copied())?;
             add_slice_patch_tiles(
                 document,
@@ -2030,8 +2137,9 @@ impl EngineState {
             world_to_index,
             occupancy,
         });
-        if let Some((cached_revision, field)) = self.leak_distance_field.clone()
+        if let Some((cached_revision, cached_vis, field)) = self.leak_distance_field.clone()
             && cached_revision == revision
+            && cached_vis == self.visibility_generation
         {
             self.publish_leak_distance_field(field);
         }
@@ -2041,7 +2149,7 @@ impl EngineState {
         self.mesh_cancel.cancel();
         self.mesh_background_cancel.cancel();
         self.leak_light_cancel.cancel();
-        self.leak_light_compute_revision = None;
+        self.leak_light_compute_key = None;
         self.leak_light_generation = self.leak_light_generation.saturating_add(1);
         self.mesh_cancel = CancellationToken::default();
         self.mesh_background_cancel = CancellationToken::default();
@@ -2301,9 +2409,10 @@ impl EngineState {
                 MeshUpdatePriority::Background => self.mesh_background_cancel.clone(),
                 MeshUpdatePriority::Live => self.mesh_cancel.clone(),
             };
-            let input = match ChunkInput::copy_from_volume(
+            let input = match ChunkInput::copy_from_volume_visible(
                 document.geometry().dimensions,
                 document.view().occupancy,
+                document.visible_labels(),
                 chunk,
                 &cancel,
             ) {
@@ -2711,10 +2820,10 @@ fn slices_for_axes(
         .collect()
 }
 
-const fn edit_value(tool: Tool) -> Option<u8> {
+const fn edit_value(tool: Tool, active_label: u8) -> Option<u8> {
     match tool {
         Tool::Inspect => None,
-        Tool::Paint | Tool::Bridge => Some(1),
+        Tool::Paint | Tool::Bridge => Some(active_label),
         Tool::Erase => Some(0),
     }
 }
@@ -2810,7 +2919,7 @@ fn calculate_brush_preview(
                     voxels: target.into_iter().collect(),
                 });
             }
-            let voxels = match (target, edit_value(tool)) {
+            let voxels = match (target, edit_value(tool, document.active_label())) {
                 (Some(center), Some(value)) => preview_changed_brush_voxels_cancellable(
                     document, center, spec, space, value, cancel,
                 )?,
@@ -2892,6 +3001,9 @@ fn preview_changed_brush_voxels_cancellable(
     };
     let dimensions = document.geometry().dimensions;
     let occupancy = document.view().occupancy;
+    let active_label = document.active_label();
+    let protect_other_labels = document.protect_other_labels();
+    let visible_labels = document.visible_labels();
     let mut voxels = Vec::new();
     let mut footprint_len = 0_usize;
     let mut examined = 0_usize;
@@ -2913,7 +3025,16 @@ fn preview_changed_brush_voxels_cancellable(
                 )));
             }
             footprint_len += 1;
-            if occupancy.get(index as usize).copied() == Some(value) {
+            let Some(&current) = occupancy.get(index as usize) else {
+                return Ok(());
+            };
+            if !can_modify_voxel(
+                current,
+                value,
+                active_label,
+                protect_other_labels,
+                visible_labels,
+            ) {
                 return Ok(());
             }
             try_push_preview_voxel(&mut voxels, dimensions, index)
@@ -2944,6 +3065,9 @@ fn bridge_changed_indices_cancellable(
         StrokeSpace::Volume3D => (0, spec.with_depth(BrushDepth::Volume)),
     };
     let occupancy = document.view().occupancy;
+    let active_label = document.active_label();
+    let protect_other_labels = document.protect_other_labels();
+    let visible_labels = document.visible_labels();
     let mut unique = HashSet::new();
     let mut indices = Vec::new();
     let mut examined = 0;
@@ -2960,7 +3084,16 @@ fn bridge_changed_indices_cancellable(
             spec,
             &mut traversal,
             |index| {
-                if occupancy.get(index as usize).copied() == Some(1) {
+                let Some(&current) = occupancy.get(index as usize) else {
+                    return Ok(());
+                };
+                if !can_modify_voxel(
+                    current,
+                    active_label,
+                    active_label,
+                    protect_other_labels,
+                    visible_labels,
+                ) {
                     return Ok(());
                 }
                 if unique.len() >= limits.maximum_changed {

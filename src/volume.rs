@@ -1,15 +1,21 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::SystemTime,
 };
 
+use rayon::prelude::*;
+
 use crate::{
     AppError, Result,
     cancel::CancellationToken,
-    codecs::{CodecSaveState, SourceVariant},
+    codecs::{CodecSaveState, NiftiExtension, SourceVariant},
     error::checked_voxel_count,
+    labels::{
+        LabelDescriptor, LabelEntry, LabelMask, LabelTable, encode_caret_label_table,
+        parse_caret_label_table,
+    },
 };
 
 pub const HISTORY_TRANSACTIONS: usize = 256;
@@ -23,11 +29,11 @@ const LEAK_DISTANCE_DIAGONALS: f64 = 8.0;
 
 pub type Matrix4 = [[f64; 4]; 4];
 
-/// A compact, read-only view of the document's live binary occupancy.
+/// A compact, read-only view of the document's live visible occupancy.
 ///
 /// The document keeps this one-bit-per-voxel mask synchronized with its byte
-/// storage under a write lock. Consumers use [`Self::try_read`] so latency
-/// sensitive work can conservatively defer rather than block during an edit.
+/// storage and label visibility under a write lock. Consumers use [`Self::try_read`]
+/// so latency sensitive work can conservatively defer rather than block during an edit.
 #[derive(Clone)]
 pub struct SharedOccupancy {
     dimensions: [u32; 3],
@@ -44,27 +50,50 @@ impl std::fmt::Debug for SharedOccupancy {
 }
 
 impl SharedOccupancy {
-    pub(crate) fn from_binary(dimensions: [u32; 3], occupancy: &[u8]) -> Result<(Self, u64)> {
+    pub(crate) fn from_voxels(
+        dimensions: [u32; 3],
+        occupancy: &[u8],
+        visible_labels: LabelMask,
+    ) -> Result<(Self, [u64; 256], u64)> {
         let mut mask = VoxelBitSet::zeroed(occupancy.len())?;
-        let mut occupied_count = 0_u64;
-        for (index, &value) in occupancy.iter().enumerate() {
-            if value > 1 {
-                return Err(AppError::InvalidDimensions(
-                    "occupancy must contain only zero or one".into(),
-                ));
+        let mut label_counts = [0_u64; 256];
+        for (word_index, chunk) in occupancy.chunks(64).enumerate() {
+            let mut word = 0_u64;
+            for (bit, &value) in chunk.iter().enumerate() {
+                label_counts[usize::from(value)] += 1;
+                if visible_labels.contains(value) {
+                    word |= 1_u64 << bit;
+                }
             }
-            if value == 1 {
-                mask.insert(index);
-                occupied_count += 1;
-            }
+            mask.words[word_index] = word;
         }
+        let occupied_count = occupancy.len() as u64 - label_counts[0];
         Ok((
             Self {
                 dimensions,
                 mask: Arc::new(RwLock::new(mask)),
             },
+            label_counts,
             occupied_count,
         ))
+    }
+
+    fn rebuild_visible(&self, occupancy: &[u8], visible_labels: LabelMask) {
+        let mut mask = self.write();
+        mask.words
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(word_index, word)| {
+                let start = word_index * 64;
+                let end = (start + 64).min(occupancy.len());
+                let mut bits = 0_u64;
+                for (bit, &value) in occupancy[start..end].iter().enumerate() {
+                    if visible_labels.contains(value) {
+                        bits |= 1_u64 << bit;
+                    }
+                }
+                *word = bits;
+            });
     }
 
     #[must_use]
@@ -228,14 +257,64 @@ pub struct DocumentSummary {
     pub normalized_non_binary: bool,
     pub revision: u64,
     pub saved_revision: u64,
+    pub label_table_dirty: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub labels: Vec<LabelEntry>,
+    pub active_label: u8,
+    pub protect_other_labels: bool,
+    pub is_multilabel: bool,
 }
 
 impl DocumentSummary {
     #[must_use]
     pub const fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.revision != self.saved_revision || self.label_table_dirty
+    }
+
+    #[must_use]
+    pub fn visible_mask(&self) -> LabelMask {
+        let mut mask = LabelMask::EMPTY;
+        for entry in &self.labels {
+            if entry.visible {
+                mask.insert(entry.id);
+            }
+        }
+        mask
+    }
+
+    #[must_use]
+    pub fn active_label_visible(&self) -> bool {
+        self.labels
+            .iter()
+            .find(|entry| entry.id == self.active_label)
+            .is_some_and(|entry| entry.visible)
+    }
+}
+
+/// Returns whether a voxel with value `current` should change to `new_value`
+/// under the active label, overwrite protection, and visibility rules.
+#[must_use]
+pub const fn can_modify_voxel(
+    current: u8,
+    new_value: u8,
+    active_label: u8,
+    protect_other_labels: bool,
+    visible_labels: LabelMask,
+) -> bool {
+    if current == new_value {
+        return false;
+    }
+    if current != 0 && !visible_labels.contains(current) {
+        return false;
+    }
+    if new_value == 0 {
+        !protect_other_labels || current == active_label
+    } else {
+        if !visible_labels.contains(new_value) {
+            return false;
+        }
+        current == 0 || !protect_other_labels
     }
 }
 
@@ -283,13 +362,9 @@ impl Transaction {
         self.changes.bytes()
     }
 
-    fn voxel_count(&self) -> u64 {
-        self.changes.voxel_count()
-    }
-
     fn changed_voxels(&self) -> ChangedVoxels<'_> {
         match &self.changes {
-            TransactionChanges::Indices(indices) => ChangedVoxels::Indices(indices),
+            TransactionChanges::Voxels { indices, .. } => ChangedVoxels::Indices(indices),
             TransactionChanges::Spans(spans) => ChangedVoxels::Spans(spans),
         }
     }
@@ -303,21 +378,27 @@ pub(crate) enum ChangedVoxels<'a> {
 
 #[derive(Clone, Debug)]
 enum TransactionChanges {
-    Indices(Vec<u32>),
+    Voxels {
+        indices: Vec<u32>,
+        previous: Vec<u8>,
+    },
     Spans(Vec<IndexSpan>),
 }
 
 impl TransactionChanges {
     const fn bytes(&self) -> usize {
         match self {
-            Self::Indices(indices) => indices.len() * size_of::<u32>(),
+            Self::Voxels { indices, previous } => {
+                indices.len() * size_of::<u32>() + previous.len() * size_of::<u8>()
+            }
             Self::Spans(spans) => spans.len() * size_of::<IndexSpan>(),
         }
     }
 
+    #[cfg(test)]
     fn voxel_count(&self) -> u64 {
         match self {
-            Self::Indices(indices) => indices.len() as u64,
+            Self::Voxels { indices, .. } => indices.len() as u64,
             Self::Spans(spans) => spans.iter().map(|span| u64::from(span.len)).sum(),
         }
     }
@@ -332,8 +413,12 @@ pub(crate) struct IndexSpan {
 #[derive(Debug)]
 struct ActiveStroke {
     indices: Vec<u32>,
-    seen: HashSet<u32>,
+    previous: Vec<u8>,
+    seen: HashMap<u32, u8>,
     value: u8,
+    active_label: u8,
+    protect_other_labels: bool,
+    visible_labels: LabelMask,
     before_revision: u64,
 }
 
@@ -346,7 +431,13 @@ pub struct VolumeDocument {
     source_variant: SourceVariant,
     save_state: CodecSaveState,
     cursor: [u32; 3],
+    label_counts: [u64; 256],
     occupied_count: u64,
+    labels: LabelTable,
+    active_label: u8,
+    visible_labels: LabelMask,
+    protect_other_labels: bool,
+    label_table_dirty: bool,
     normalized_non_binary: bool,
     revision: u64,
     saved_revision: u64,
@@ -366,6 +457,26 @@ impl VolumeDocument {
         save_state: CodecSaveState,
         normalized_non_binary: bool,
     ) -> Result<Self> {
+        Self::new_with_labels(
+            geometry,
+            occupancy,
+            source_identity,
+            source_variant,
+            save_state,
+            normalized_non_binary,
+            &[],
+        )
+    }
+
+    pub fn new_with_labels(
+        geometry: VolumeGeometry,
+        occupancy: Vec<u8>,
+        source_identity: SourceIdentity,
+        source_variant: SourceVariant,
+        save_state: CodecSaveState,
+        normalized_non_binary: bool,
+        decoded_labels: &[LabelDescriptor],
+    ) -> Result<Self> {
         let count = checked_voxel_count(geometry.dimensions)?;
         if occupancy.len() != count {
             return Err(AppError::InvalidDimensions(format!(
@@ -373,8 +484,11 @@ impl VolumeDocument {
                 occupancy.len()
             )));
         }
-        let (shared_occupancy, occupied_count) =
-            SharedOccupancy::from_binary(geometry.dimensions, &occupancy)?;
+        let visible_labels = LabelMask::ALL_NONZERO;
+        let (shared_occupancy, label_counts, occupied_count) =
+            SharedOccupancy::from_voxels(geometry.dimensions, &occupancy, visible_labels)?;
+        let labels = LabelTable::from_decoded(decoded_labels, &label_counts);
+        let active_label = labels.first_id();
         let revision = 1;
         Ok(Self {
             cursor: geometry.dimensions.map(|axis| axis / 2),
@@ -384,7 +498,13 @@ impl VolumeDocument {
             source_identity,
             source_variant,
             save_state,
+            label_counts,
             occupied_count,
+            labels,
+            active_label,
+            visible_labels,
+            protect_other_labels: true,
+            label_table_dirty: false,
             normalized_non_binary,
             revision,
             saved_revision: if normalized_non_binary { 0 } else { revision },
@@ -409,9 +529,88 @@ impl VolumeDocument {
             normalized_non_binary: self.normalized_non_binary,
             revision: self.revision,
             saved_revision: self.saved_revision,
+            label_table_dirty: self.label_table_dirty,
             can_undo: !self.undo.is_empty(),
             can_redo: !self.redo.is_empty(),
+            labels: self.labels.entries(self.visible_labels, &self.label_counts),
+            active_label: self.active_label,
+            protect_other_labels: self.protect_other_labels,
+            is_multilabel: self.labels.is_multilabel(),
         }
+    }
+
+    #[must_use]
+    pub const fn active_label(&self) -> u8 {
+        self.active_label
+    }
+
+    #[must_use]
+    pub const fn visible_labels(&self) -> LabelMask {
+        self.visible_labels
+    }
+
+    #[must_use]
+    pub const fn protect_other_labels(&self) -> bool {
+        self.protect_other_labels
+    }
+
+    #[must_use]
+    pub const fn label_table(&self) -> &LabelTable {
+        &self.labels
+    }
+
+    pub fn set_active_label(&mut self, id: u8) -> Result<()> {
+        if !self.labels.contains(id) {
+            return Err(AppError::InvalidDimensions(format!(
+                "label {id} does not exist in this volume"
+            )));
+        }
+        self.active_label = id;
+        Ok(())
+    }
+
+    pub fn set_visible_labels(&mut self, visible: LabelMask) -> LabelMask {
+        let changed = self.visible_labels.symmetric_difference(visible);
+        if changed.is_empty() {
+            return changed;
+        }
+        self.visible_labels = visible;
+        self.shared_occupancy
+            .rebuild_visible(&self.occupancy, self.visible_labels);
+        changed
+    }
+
+    pub const fn set_protect_other_labels(&mut self, protect: bool) {
+        self.protect_other_labels = protect;
+    }
+
+    pub fn add_label(&mut self, requested_id: Option<u8>, name: &str) -> Result<u8> {
+        if matches!(self.source_variant, SourceVariant::Binvox { version: 1 }) {
+            return Err(AppError::InvalidDimensions(
+                "BINVOX version 1 supports only one label; use NIfTI, VOX, or BINVOX version 2 for multiple labels".into(),
+            ));
+        }
+        let id = self.labels.add_label(requested_id, name)?;
+        self.visible_labels.insert(id);
+        self.active_label = id;
+        if let CodecSaveState::Nifti(metadata) = &mut self.save_state {
+            let descriptors = self.labels.descriptors();
+            if let Some(extension) = metadata
+                .extensions
+                .iter_mut()
+                .find(|extension| parse_caret_label_table(&extension.payload).is_some())
+            {
+                extension.payload =
+                    encode_caret_label_table(&descriptors, Some(&extension.payload));
+            } else {
+                metadata.extensions.push(NiftiExtension {
+                    code: 0,
+                    payload: encode_caret_label_table(&descriptors, None),
+                });
+            }
+            self.label_table_dirty = true;
+        }
+        Ok(id)
     }
 
     #[must_use]
@@ -482,18 +681,23 @@ impl VolumeDocument {
     }
 
     pub fn begin_stroke(&mut self, value: u8) -> Result<()> {
-        if value > 1 {
-            return Err(AppError::InvalidDimensions(
-                "stroke value must be zero or one".into(),
-            ));
+        if value != 0 && !self.labels.contains(value) {
+            return Err(AppError::InvalidDimensions(format!(
+                "stroke value {value} is not an existing label"
+            )));
         }
         if self.active_stroke.is_some() {
             self.cancel_stroke();
         }
+        let active_label = if value == 0 { self.active_label } else { value };
         self.active_stroke = Some(ActiveStroke {
             indices: Vec::new(),
-            seen: HashSet::new(),
+            previous: Vec::new(),
+            seen: HashMap::new(),
             value,
+            active_label,
+            protect_other_labels: self.protect_other_labels,
+            visible_labels: self.visible_labels,
             before_revision: self.revision,
         });
         Ok(())
@@ -503,6 +707,7 @@ impl VolumeDocument {
         &mut self,
         indices: impl IntoIterator<Item = u32>,
     ) -> Result<usize> {
+        const ENTRY_BYTES: usize = size_of::<u32>() + size_of::<u8>();
         let stroke = self.active_stroke.as_mut().ok_or_else(|| {
             AppError::InvalidDimensions("a stroke must begin before samples are applied".into())
         })?;
@@ -517,15 +722,21 @@ impl VolumeDocument {
                     "stroke index {index} is outside the volume"
                 )));
             };
-            // Every index changed by this stroke already contains `stroke.value`,
-            // so the occupancy check also rejects repeated indices without a
-            // second hash-table lookup.
-            if *cell == stroke.value {
+            let current = *cell;
+            // Every index already changed by this stroke now equals `stroke.value`,
+            // so this guard also skips repeated indices without a hash lookup.
+            if !can_modify_voxel(
+                current,
+                stroke.value,
+                stroke.active_label,
+                stroke.protect_other_labels,
+                stroke.visible_labels,
+            ) {
                 continue;
             }
-            if stroke.indices.len() >= HISTORY_BYTES / size_of::<u32>() {
+            if stroke.indices.len() >= HISTORY_BYTES / ENTRY_BYTES {
                 return Err(AppError::Allocation {
-                    bytes: HISTORY_BYTES + size_of::<u32>(),
+                    bytes: HISTORY_BYTES + ENTRY_BYTES,
                 });
             }
             if stroke.indices.len() == stroke.indices.capacity() {
@@ -536,23 +747,35 @@ impl VolumeDocument {
                         bytes: (stroke.indices.len() + 1024) * size_of::<u32>(),
                     })?;
             }
+            if stroke.previous.len() == stroke.previous.capacity() {
+                stroke
+                    .previous
+                    .try_reserve(1024)
+                    .map_err(|_| AppError::Allocation {
+                        bytes: (stroke.previous.len() + 1024) * size_of::<u8>(),
+                    })?;
+            }
             if stroke.seen.len() == stroke.seen.capacity() {
                 stroke
                     .seen
                     .try_reserve(1024)
                     .map_err(|_| AppError::Allocation {
-                        bytes: (stroke.seen.len() + 1024) * (size_of::<u32>() + size_of::<usize>()),
+                        bytes: (stroke.seen.len() + 1024)
+                            * (size_of::<u32>() + size_of::<u8>() + size_of::<usize>()),
                     })?;
             }
-            stroke.seen.insert(index);
-            if stroke.value == 1 {
+            stroke.seen.insert(index, current);
+            self.label_counts[usize::from(current)] -= 1;
+            self.label_counts[usize::from(stroke.value)] += 1;
+            if current == 0 && stroke.value != 0 {
                 self.occupied_count += 1;
-            } else {
+            } else if current != 0 && stroke.value == 0 {
                 self.occupied_count -= 1;
             }
             *cell = stroke.value;
-            shared_occupancy.set(offset, stroke.value == 1);
+            shared_occupancy.set(offset, stroke.visible_labels.contains(stroke.value));
             stroke.indices.push(index);
+            stroke.previous.push(current);
             changed += 1;
         }
         Ok(changed)
@@ -566,17 +789,14 @@ impl VolumeDocument {
     }
 
     pub(crate) fn stroke_start_occupied(&self, index: u32) -> Option<bool> {
-        let current = self
-            .occupancy
-            .get(usize::try_from(index).ok()?)
-            .map(|&value| value == 1)?;
-        Some(self.active_stroke.as_ref().map_or(current, |stroke| {
-            if stroke.seen.contains(&index) {
-                stroke.value == 0
-            } else {
-                current
-            }
-        }))
+        let offset = usize::try_from(index).ok()?;
+        let current = *self.occupancy.get(offset)?;
+        let value = self
+            .active_stroke
+            .as_ref()
+            .and_then(|stroke| stroke.seen.get(&index).copied())
+            .unwrap_or(current);
+        Some(self.visible_labels.contains(value))
     }
 
     pub fn finish_stroke(&mut self) -> Option<u64> {
@@ -586,7 +806,10 @@ impl VolumeDocument {
         }
         let after_revision = self.allocate_revision();
         let transaction = Transaction {
-            changes: TransactionChanges::Indices(stroke.indices),
+            changes: TransactionChanges::Voxels {
+                indices: stroke.indices,
+                previous: stroke.previous,
+            },
             value: stroke.value,
             before_revision: stroke.before_revision,
             after_revision,
@@ -604,38 +827,52 @@ impl VolumeDocument {
         let Some(stroke) = self.active_stroke.take() else {
             return;
         };
-        let old_value = 1 - stroke.value;
         let mut shared_occupancy = self.shared_occupancy.write();
-        for index in stroke.indices {
-            self.occupancy[index as usize] = old_value;
-            shared_occupancy.set(index as usize, old_value == 1);
-            if old_value == 1 {
-                self.occupied_count += 1;
-            } else {
+        for (index, old_value) in stroke.indices.into_iter().zip(stroke.previous) {
+            let offset = index as usize;
+            self.occupancy[offset] = old_value;
+            shared_occupancy.set(offset, self.visible_labels.contains(old_value));
+            self.label_counts[usize::from(stroke.value)] -= 1;
+            self.label_counts[usize::from(old_value)] += 1;
+            if stroke.value != 0 && old_value == 0 {
                 self.occupied_count -= 1;
+            } else if stroke.value == 0 && old_value != 0 {
+                self.occupied_count += 1;
             }
         }
     }
 
     /// Fill every empty voxel that cannot reach a volume boundary through a
-    /// six-connected path. The volume is not changed until classification and
-    /// undo history construction have both completed successfully.
+    /// six-connected path avoiding currently visible labels. Hidden labels do not
+    /// block exterior reachability and are never overwritten. Enclosed empty voxels
+    /// are filled with the active label.
     pub fn fill_enclosed_cavities(&mut self, cancel: &CancellationToken) -> Result<u64> {
         self.cancel_stroke();
         cancel.check()?;
+        let fill_label = self.active_label;
+        if !self.visible_labels.contains(fill_label) {
+            return Err(AppError::InvalidDimensions(
+                "show the active label before filling enclosed cavities".into(),
+            ));
+        }
 
         let dimensions = self.geometry.dimensions.map(|axis| axis as usize);
         let voxel_count = self.occupancy.len() as u64;
+        let visible_occupied_count: u64 = (1..=u8::MAX)
+            .filter(|&id| self.visible_labels.contains(id))
+            .map(|id| self.label_counts[usize::from(id)])
+            .sum();
         // Empty and full masks are common import states, and a volume thinner
         // than three voxels has no voxel that is interior on every axis.
-        if self.occupied_count == 0
+        if visible_occupied_count == 0
             || self.occupied_count == voxel_count
             || dimensions.contains(&1)
             || dimensions.contains(&2)
         {
             return Ok(0);
         }
-        let exterior = classify_exterior_empty(&self.occupancy, dimensions, cancel)?;
+        let exterior =
+            classify_exterior_empty(&self.occupancy, dimensions, self.visible_labels, cancel)?;
 
         let max_spans = HISTORY_BYTES / size_of::<IndexSpan>();
         let mut spans: Vec<IndexSpan> = Vec::new();
@@ -683,21 +920,23 @@ impl VolumeDocument {
         if spans.is_empty() {
             return Ok(0);
         }
-        let added = spans.iter().map(|span| u64::from(span.len)).sum();
+        let added: u64 = spans.iter().map(|span| u64::from(span.len)).sum();
         let mut shared_occupancy = self.shared_occupancy.write();
         for span in &spans {
             let start = span.start as usize;
             let end = start + span.len as usize;
-            self.occupancy[start..end].fill(1);
+            self.occupancy[start..end].fill(fill_label);
             shared_occupancy.fill(start, end, true);
         }
         drop(shared_occupancy);
         self.occupied_count += added;
+        self.label_counts[0] -= added;
+        self.label_counts[usize::from(fill_label)] += added;
         let before_revision = self.revision;
         let after_revision = self.allocate_revision();
         let transaction = Transaction {
             changes: TransactionChanges::Spans(spans),
-            value: 1,
+            value: fill_label,
             before_revision,
             after_revision,
         };
@@ -711,14 +950,16 @@ impl VolumeDocument {
     }
 
     /// Computes reach-independent physical path distances from the volume boundary
-    /// through six-connected empty voxels. `u16::MAX` denotes occupied or enclosed
-    /// space; finite values are multiplied by the returned field's distance scale.
+    /// through six-connected non-visible/empty voxels. `u16::MAX` denotes visible
+    /// solid or enclosed space; finite values are multiplied by the returned
+    /// field's distance scale.
     pub fn leak_distance_field(&self, cancel: &CancellationToken) -> Result<LeakDistanceField> {
         cancel.check()?;
         compute_leak_distance(
             &self.occupancy,
             self.geometry.dimensions,
             &self.geometry.spacing,
+            self.visible_labels,
             cancel,
         )
     }
@@ -726,7 +967,7 @@ impl VolumeDocument {
     pub fn undo(&mut self) -> Option<u64> {
         self.cancel_stroke();
         let transaction = self.undo.pop()?;
-        self.apply_transaction(&transaction, 1 - transaction.value);
+        self.apply_transaction_undo(&transaction);
         self.revision = transaction.before_revision;
         let revision = self.revision;
         self.redo.push(transaction);
@@ -736,7 +977,7 @@ impl VolumeDocument {
     pub fn redo(&mut self) -> Option<u64> {
         self.cancel_stroke();
         let transaction = self.redo.pop()?;
-        self.apply_transaction(&transaction, transaction.value);
+        self.apply_transaction_redo(&transaction);
         self.revision = transaction.after_revision;
         let revision = self.revision;
         self.undo.push(transaction);
@@ -760,6 +1001,8 @@ impl VolumeDocument {
         }
         self.saved_revision = self.revision;
         self.normalized_non_binary = false;
+        self.label_table_dirty = false;
+        self.labels.clear_modified();
     }
 
     #[must_use]
@@ -835,29 +1078,70 @@ impl VolumeDocument {
         revision
     }
 
-    fn apply_transaction(&mut self, transaction: &Transaction, value: u8) {
+    fn apply_transaction_undo(&mut self, transaction: &Transaction) {
         let mut shared_occupancy = self.shared_occupancy.write();
         match &transaction.changes {
-            TransactionChanges::Indices(indices) => {
-                for &index in indices {
-                    self.occupancy[index as usize] = value;
-                    shared_occupancy.set(index as usize, value == 1);
+            TransactionChanges::Voxels { indices, previous } => {
+                for (&index, &old_value) in indices.iter().zip(previous.iter()) {
+                    let offset = index as usize;
+                    self.occupancy[offset] = old_value;
+                    shared_occupancy.set(offset, self.visible_labels.contains(old_value));
+                    self.label_counts[usize::from(transaction.value)] -= 1;
+                    self.label_counts[usize::from(old_value)] += 1;
+                    if transaction.value != 0 && old_value == 0 {
+                        self.occupied_count -= 1;
+                    } else if transaction.value == 0 && old_value != 0 {
+                        self.occupied_count += 1;
+                    }
                 }
             }
             TransactionChanges::Spans(spans) => {
+                let mut count = 0_u64;
                 for span in spans {
                     let start = span.start as usize;
                     let end = start + span.len as usize;
-                    self.occupancy[start..end].fill(value);
-                    shared_occupancy.fill(start, end, value == 1);
+                    self.occupancy[start..end].fill(0);
+                    shared_occupancy.fill(start, end, false);
+                    count += u64::from(span.len);
                 }
+                self.label_counts[usize::from(transaction.value)] -= count;
+                self.label_counts[0] += count;
+                self.occupied_count -= count;
             }
         }
-        let count = transaction.voxel_count();
-        if value == 1 {
-            self.occupied_count += count;
-        } else {
-            self.occupied_count -= count;
+    }
+
+    fn apply_transaction_redo(&mut self, transaction: &Transaction) {
+        let mut shared_occupancy = self.shared_occupancy.write();
+        let new_visible = self.visible_labels.contains(transaction.value);
+        match &transaction.changes {
+            TransactionChanges::Voxels { indices, previous } => {
+                for (&index, &old_value) in indices.iter().zip(previous.iter()) {
+                    let offset = index as usize;
+                    self.occupancy[offset] = transaction.value;
+                    shared_occupancy.set(offset, new_visible);
+                    self.label_counts[usize::from(old_value)] -= 1;
+                    self.label_counts[usize::from(transaction.value)] += 1;
+                    if old_value == 0 && transaction.value != 0 {
+                        self.occupied_count += 1;
+                    } else if old_value != 0 && transaction.value == 0 {
+                        self.occupied_count -= 1;
+                    }
+                }
+            }
+            TransactionChanges::Spans(spans) => {
+                let mut count = 0_u64;
+                for span in spans {
+                    let start = span.start as usize;
+                    let end = start + span.len as usize;
+                    self.occupancy[start..end].fill(transaction.value);
+                    shared_occupancy.fill(start, end, new_visible);
+                    count += u64::from(span.len);
+                }
+                self.label_counts[0] -= count;
+                self.label_counts[usize::from(transaction.value)] += count;
+                self.occupied_count += count;
+            }
         }
     }
 
@@ -873,10 +1157,11 @@ pub(crate) fn compute_leak_distance(
     occupancy: &[u8],
     dimensions: [u32; 3],
     spacing: &[f64; 3],
+    visible_labels: LabelMask,
     cancel: &CancellationToken,
 ) -> Result<LeakDistanceField> {
     let dimensions = dimensions.map(|axis| axis as usize);
-    propagate_leak_distance(occupancy, dimensions, spacing, cancel)
+    propagate_leak_distance(occupancy, dimensions, spacing, visible_labels, cancel)
 }
 
 #[derive(Debug)]
@@ -971,6 +1256,7 @@ impl VoxelBitSet {
 fn classify_exterior_empty(
     occupancy: &[u8],
     dimensions: [usize; 3],
+    visible_labels: LabelMask,
     cancel: &CancellationToken,
 ) -> Result<VoxelBitSet> {
     let [nx, ny, nz] = dimensions;
@@ -991,6 +1277,7 @@ fn classify_exterior_empty(
                 row,
                 occupancy,
                 dimensions,
+                visible_labels,
                 &mut exterior,
                 &mut stack,
                 cancel,
@@ -1000,6 +1287,7 @@ fn classify_exterior_empty(
                     row + nx - 1,
                     occupancy,
                     dimensions,
+                    visible_labels,
                     &mut exterior,
                     &mut stack,
                     cancel,
@@ -1018,6 +1306,7 @@ fn classify_exterior_empty(
                 plane_start + x,
                 occupancy,
                 dimensions,
+                visible_labels,
                 &mut exterior,
                 &mut stack,
                 cancel,
@@ -1027,6 +1316,7 @@ fn classify_exterior_empty(
                     plane_start + (ny - 1) * nx + x,
                     occupancy,
                     dimensions,
+                    visible_labels,
                     &mut exterior,
                     &mut stack,
                     cancel,
@@ -1045,6 +1335,7 @@ fn classify_exterior_empty(
                 row + x,
                 occupancy,
                 dimensions,
+                visible_labels,
                 &mut exterior,
                 &mut stack,
                 cancel,
@@ -1054,6 +1345,7 @@ fn classify_exterior_empty(
                     (nz - 1) * plane + row + x,
                     occupancy,
                     dimensions,
+                    visible_labels,
                     &mut exterior,
                     &mut stack,
                     cancel,
@@ -1069,12 +1361,14 @@ fn propagate_leak_distance(
     occupancy: &[u8],
     dimensions: [usize; 3],
     spacing: &[f64; 3],
+    visible_labels: LabelMask,
     cancel: &CancellationToken,
 ) -> Result<LeakDistanceField> {
     propagate_leak_distance_with_queue_limit(
         occupancy,
         dimensions,
         spacing,
+        visible_labels,
         LEAK_DISTANCE_QUEUE_BYTES / size_of::<u32>(),
         cancel,
     )
@@ -1084,6 +1378,7 @@ fn propagate_leak_distance_with_queue_limit(
     occupancy: &[u8],
     dimensions: [usize; 3],
     spacing: &[f64; 3],
+    visible_labels: LabelMask,
     maximum_queued: usize,
     cancel: &CancellationToken,
 ) -> Result<LeakDistanceField> {
@@ -1127,7 +1422,7 @@ fn propagate_leak_distance_with_queue_limit(
 
     {
         let mut seed = |index: usize| -> Result<()> {
-            if occupancy[index] != 0 || steps[index] != SEALED_LEAK_DISTANCE {
+            if visible_labels.contains(occupancy[index]) || steps[index] != SEALED_LEAK_DISTANCE {
                 return Ok(());
             }
             steps[index] = 0;
@@ -1201,7 +1496,7 @@ fn propagate_leak_distance_with_queue_limit(
                     let Some(neighbor) = neighbor else {
                         continue;
                     };
-                    if occupancy[neighbor] != 0 {
+                    if visible_labels.contains(occupancy[neighbor]) {
                         continue;
                     }
                     let candidate = level
@@ -1240,7 +1535,7 @@ fn propagate_leak_distance_with_queue_limit(
 
     if degraded {
         drop(buckets);
-        let exterior = classify_exterior_empty(occupancy, dimensions, cancel)?;
+        let exterior = classify_exterior_empty(occupancy, dimensions, visible_labels, cancel)?;
         for (index, step) in steps.iter_mut().enumerate() {
             if index.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
                 cancel.check()?;
@@ -1272,11 +1567,12 @@ fn flood_exterior_seed(
     seed: usize,
     occupancy: &[u8],
     dimensions: [usize; 3],
+    visible_labels: LabelMask,
     exterior: &mut VoxelBitSet,
     stack: &mut Vec<u32>,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    if occupancy[seed] != 0 || exterior.contains(seed) {
+    if visible_labels.contains(occupancy[seed]) || exterior.contains(seed) {
         return Ok(());
     }
     push_flood_seed(stack, seed)?;
@@ -1290,7 +1586,7 @@ fn flood_exterior_seed(
         }
         processed_spans += 1;
         let seed = seed as usize;
-        if occupancy[seed] != 0 || exterior.contains(seed) {
+        if visible_labels.contains(occupancy[seed]) || exterior.contains(seed) {
             continue;
         }
         let z = seed / plane;
@@ -1305,7 +1601,7 @@ fn flood_exterior_seed(
                 cancel.check()?;
             }
             let candidate = row + first_x - 1;
-            if occupancy[candidate] != 0 || exterior.contains(candidate) {
+            if visible_labels.contains(occupancy[candidate]) || exterior.contains(candidate) {
                 break;
             }
             first_x -= 1;
@@ -1316,7 +1612,7 @@ fn flood_exterior_seed(
                 cancel.check()?;
             }
             let candidate = row + last_x + 1;
-            if occupancy[candidate] != 0 || exterior.contains(candidate) {
+            if visible_labels.contains(occupancy[candidate]) || exterior.contains(candidate) {
                 break;
             }
             last_x += 1;
@@ -1334,6 +1630,7 @@ fn flood_exterior_seed(
                 first_x,
                 last_x,
                 occupancy,
+                visible_labels,
                 exterior,
                 stack,
                 cancel,
@@ -1345,6 +1642,7 @@ fn flood_exterior_seed(
                 first_x,
                 last_x,
                 occupancy,
+                visible_labels,
                 exterior,
                 stack,
                 cancel,
@@ -1356,6 +1654,7 @@ fn flood_exterior_seed(
                 first_x,
                 last_x,
                 occupancy,
+                visible_labels,
                 exterior,
                 stack,
                 cancel,
@@ -1367,6 +1666,7 @@ fn flood_exterior_seed(
                 first_x,
                 last_x,
                 occupancy,
+                visible_labels,
                 exterior,
                 stack,
                 cancel,
@@ -1377,11 +1677,13 @@ fn flood_exterior_seed(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_projected_segments(
     row: usize,
     first_x: usize,
     last_x: usize,
     occupancy: &[u8],
+    visible_labels: LabelMask,
     exterior: &VoxelBitSet,
     stack: &mut Vec<u32>,
     cancel: &CancellationToken,
@@ -1392,7 +1694,7 @@ fn enqueue_projected_segments(
             cancel.check()?;
         }
         let index = row + x;
-        if occupancy[index] != 0 || exterior.contains(index) {
+        if visible_labels.contains(occupancy[index]) || exterior.contains(index) {
             x += 1;
             continue;
         }
@@ -1400,7 +1702,7 @@ fn enqueue_projected_segments(
         x += 1;
         while x <= last_x {
             let index = row + x;
-            if occupancy[index] != 0 || exterior.contains(index) {
+            if visible_labels.contains(occupancy[index]) || exterior.contains(index) {
                 break;
             }
             x += 1;
@@ -1617,9 +1919,13 @@ mod tests {
                 occupancy.push(u8::from(random >> 61 < 3));
             }
 
-            let actual =
-                classify_exterior_empty(&occupancy, dimensions, &CancellationToken::default())
-                    .unwrap();
+            let actual = classify_exterior_empty(
+                &occupancy,
+                dimensions,
+                LabelMask::ALL_NONZERO,
+                &CancellationToken::default(),
+            )
+            .unwrap();
             let expected = naive_exterior(&occupancy, dimensions);
             for (index, &is_exterior) in expected.iter().enumerate() {
                 assert_eq!(
@@ -1645,6 +1951,7 @@ mod tests {
             &occupancy,
             dimensions,
             &[1.0; 3],
+            LabelMask::ALL_NONZERO,
             &CancellationToken::default(),
         )
         .unwrap();
@@ -1678,6 +1985,7 @@ mod tests {
             &occupancy,
             dimensions,
             &[4.0, 1.0, 1.0],
+            LabelMask::ALL_NONZERO,
             &CancellationToken::default(),
         )
         .unwrap();
@@ -1703,6 +2011,7 @@ mod tests {
                 &occupancy,
                 dimensions,
                 &[1.0, 2.0, 3.0],
+                LabelMask::ALL_NONZERO,
                 &CancellationToken::default(),
             )
             .unwrap();
@@ -1733,6 +2042,7 @@ mod tests {
             &occupancy,
             dimensions,
             &[1.0; 3],
+            LabelMask::ALL_NONZERO,
             0,
             &CancellationToken::default(),
         )

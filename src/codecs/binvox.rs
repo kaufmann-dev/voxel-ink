@@ -61,7 +61,6 @@ impl VolumeCodec for BinvoxCodec {
         let mut payload_bytes = 0_u64;
         let total_voxels =
             u64::try_from(voxel_count).map_err(|_| AppError::VoxelLimit { voxels: u64::MAX })?;
-        let mut normalized_non_binary = false;
 
         while file_index < total_voxels {
             cancel.check()?;
@@ -89,11 +88,15 @@ impl VolumeCodec for BinvoxCodec {
                     "RLE data expands beyond the declared dimensions",
                 ));
             }
-            if value > 1 {
-                normalized_non_binary = true;
-            }
             if value != 0 {
-                fill_occupied_run(&mut occupancy, [nx, ny, nz], yz_plane, file_index, end)?;
+                fill_voxel_run(
+                    &mut occupancy,
+                    [nx, ny, nz],
+                    yz_plane,
+                    file_index,
+                    end,
+                    value,
+                )?;
             }
             file_index = end;
         }
@@ -117,7 +120,8 @@ impl VolumeCodec for BinvoxCodec {
             geometry,
             save_state: CodecSaveState::Binvox(metadata),
             source_variant: SourceVariant::Binvox { version },
-            normalized_non_binary,
+            normalized_non_binary: false,
+            labels: Vec::new(),
         })
     }
 
@@ -143,7 +147,7 @@ impl VolumeCodec for BinvoxCodec {
                 "BINVOX version {destination_version}"
             )));
         }
-        validate_volume(volume, metadata.dimensions)?;
+        validate_volume(volume, metadata.version, metadata.dimensions)?;
 
         let header = format!(
             "#binvox {}\ndim {} {} {}\ntranslate {} {} {}\nscale {}\ndata\n",
@@ -381,12 +385,13 @@ fn read_payload_pair(reader: &mut impl Read) -> Result<[u8; 2]> {
     }
 }
 
-fn fill_occupied_run(
+fn fill_voxel_run(
     occupancy: &mut [u8],
     dimensions: [u64; 3],
     yz_plane: u64,
     start: u64,
     end: u64,
+    value: u8,
 ) -> Result<()> {
     let [nx, ny, nz] = dimensions;
     let mut x = start / yz_plane;
@@ -397,7 +402,7 @@ fn fill_occupied_run(
     for _ in start..end {
         let index = usize::try_from(canonical)
             .map_err(|_| AppError::invalid(FORMAT, "voxel index cannot be represented"))?;
-        occupancy[index] = 1;
+        occupancy[index] = value;
         y += 1;
         if y == ny {
             y = 0;
@@ -434,7 +439,11 @@ fn validate_metadata(metadata: &BinvoxMetadata) -> Result<()> {
     Ok(())
 }
 
-fn validate_volume(volume: VolumeView<'_>, expected_dimensions: [u32; 3]) -> Result<()> {
+fn validate_volume(
+    volume: VolumeView<'_>,
+    version: u32,
+    expected_dimensions: [u32; 3],
+) -> Result<()> {
     if volume.dimensions != expected_dimensions || volume.geometry.dimensions != expected_dimensions
     {
         return Err(AppError::InvalidDimensions(
@@ -448,9 +457,9 @@ fn validate_volume(volume: VolumeView<'_>, expected_dimensions: [u32; 3]) -> Res
             volume.occupancy.len()
         )));
     }
-    if volume.occupancy.iter().any(|&value| value > 1) {
+    if version == 1 && volume.occupancy.iter().any(|&value| value > 1) {
         return Err(AppError::InvalidDimensions(
-            "occupancy must contain only zero or one".into(),
+            "BINVOX version 1 occupancy must contain only zero or one".into(),
         ));
     }
     Ok(())
@@ -563,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn version_two_normalizes_non_binary_values() {
+    fn version_two_preserves_multilabel_values() {
         let bytes = file(2, [2, 1, 1], &[7, 1, 0, 1]);
         let decoded = BINVOX_CODEC
             .decode(
@@ -573,8 +582,8 @@ mod tests {
                 &CancellationToken::default(),
             )
             .unwrap();
-        assert_eq!(decoded.occupancy, [1, 0]);
-        assert!(decoded.normalized_non_binary);
+        assert_eq!(decoded.occupancy, [7, 0]);
+        assert!(!decoded.normalized_non_binary);
         assert_eq!(
             decoded.save_state,
             CodecSaveState::Binvox(BinvoxMetadata {
@@ -668,7 +677,7 @@ mod tests {
             scale: 3.5,
         };
         let geometry = geometry_from_metadata(&metadata).unwrap();
-        let occupancy = [0, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1];
+        let occupancy = [0, 1, 0, 2, 7, 0, 0, 0, 3, 0, 255, 1];
         let mut encoded = Vec::new();
         BINVOX_CODEC
             .encode(

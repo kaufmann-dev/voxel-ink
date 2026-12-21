@@ -16,6 +16,7 @@ use crate::{
         StrokeDisposition, StrokeSpace,
     },
     io::SaveMode,
+    labels::{LabelEntry, LabelMask, gpu_palette_from_summary},
     renderer::{
         FlyCollisionMode, FlyMovement, FlyMovementBasis, SceneBridge, VolumePaintCallback,
         VolumeViewMode, VoxelHighlightKind, leak_compute_supported,
@@ -429,6 +430,10 @@ pub struct VoxelInkApp {
     maximized_pane: Option<WorkspacePane>,
     workspace_column_ratio: f32,
     workspace_row_ratio: f32,
+    adding_label: bool,
+    new_label_id: u8,
+    new_label_name: String,
+    label_text_edit_focused: bool,
 }
 
 impl VoxelInkApp {
@@ -534,6 +539,10 @@ impl VoxelInkApp {
             maximized_pane: None,
             workspace_column_ratio: 0.5,
             workspace_row_ratio: 0.5,
+            adding_label: false,
+            new_label_id: 2,
+            new_label_name: String::new(),
+            label_text_edit_focused: false,
         };
         if let Some(path) = initial_path {
             match app.engine.start_load(path) {
@@ -693,6 +702,15 @@ impl VoxelInkApp {
                     self.deferred_bridge_release = None;
                     self.bridge_anchor = None;
                     self.summary = Some(summary);
+                    self.adding_label = false;
+                    self.new_label_name.clear();
+                    self.label_text_edit_focused = false;
+                    if let Some(summary) = &self.summary {
+                        self.scene.set_label_palette(gpu_palette_from_summary(
+                            &summary.labels,
+                            summary.is_multilabel,
+                        ));
+                    }
                     self.stroke = None;
                     self.bridge_commit = None;
                     self.maximized_pane = None;
@@ -708,6 +726,9 @@ impl VoxelInkApp {
                     self.release_fly_cursor(ctx);
                     self.epoch = epoch;
                     self.summary = None;
+                    self.adding_label = false;
+                    self.new_label_name.clear();
+                    self.label_text_edit_focused = false;
                     self.slices.clear();
                     self.textures.clear();
                     slice_texture_uploads.clear();
@@ -740,17 +761,38 @@ impl VoxelInkApp {
                         .summary
                         .as_ref()
                         .is_some_and(|current| current.revision != summary.revision);
+                    let display_changed = self.summary.as_ref().is_none_or(|current| {
+                        current.is_multilabel != summary.is_multilabel
+                            || label_display_changed(&current.labels, &summary.labels)
+                    });
+                    let edit_policy_changed = self.summary.as_ref().is_some_and(|current| {
+                        current.active_label != summary.active_label
+                            || current.protect_other_labels != summary.protect_other_labels
+                    });
                     self.summary = Some(summary);
-                    if revision_changed {
-                        self.preview_notice = None;
-                        self.bridge_notice = None;
+                    if display_changed && let Some(summary) = &self.summary {
+                        self.scene.set_label_palette(gpu_palette_from_summary(
+                            &summary.labels,
+                            summary.is_multilabel,
+                        ));
+                        for axis in [SliceAxis::Axial, SliceAxis::Coronal, SliceAxis::Sagittal] {
+                            if self.slices.contains_key(&axis) {
+                                slice_texture_uploads.full(axis);
+                            }
+                        }
+                    }
+                    if revision_changed || display_changed || edit_policy_changed {
+                        if revision_changed {
+                            self.preview_notice = None;
+                            self.bridge_notice = None;
+                            self.pending_preview = None;
+                            self.deferred_bridge_release = None;
+                            self.bridge_anchor = None;
+                        }
                         self.brush_preview_generation =
                             self.brush_preview_generation.saturating_add(1);
                         self.engine.cancel_preview();
                         self.last_preview_request = None;
-                        self.pending_preview = None;
-                        self.deferred_bridge_release = None;
-                        self.bridge_anchor = None;
                         self.brush_preview_target = None;
                         self.brush_preview_voxels.clear();
                         self.brush_preview_kind = None;
@@ -1097,6 +1139,12 @@ impl VoxelInkApp {
             || self.error_message.is_some()
             || !self.busy.is_empty()
             || self.dialog.is_some()
+    }
+
+    fn text_input_focused(&self) -> bool {
+        !self.fly_captured
+            && (self.label_text_edit_focused
+                || self.adding_label && self.egui_ctx.egui_wants_keyboard_input())
     }
 
     fn handle_tool_shortcuts(&mut self, ctx: &egui::Context) {
@@ -1761,6 +1809,11 @@ impl VoxelInkApp {
                             )
                         });
 
+                        if self.summary.is_some() {
+                            ui.add_space(10.0);
+                            self.labels_card(ui, card, ready);
+                        }
+
                         ui.add_space(10.0);
                         let card_width = ui.available_width();
                         let view_card = card.show(ui, |ui| {
@@ -2081,10 +2134,15 @@ impl VoxelInkApp {
                                 .wrap(),
                             );
                             ui.add_space(10.0);
+                            let active_label_visible = self
+                                .summary
+                                .as_ref()
+                                .is_none_or(DocumentSummary::active_label_visible);
+                            let fill_ready = ready && active_label_visible;
                             let mut action_text =
                                 egui::RichText::new("Fill enclosed cavities").strong();
                             if let Some(color) = cavity_fill_action_text_color(
-                                ready,
+                                fill_ready,
                                 self.forced_colors,
                             ) {
                                 action_text = action_text.color(color);
@@ -2092,7 +2150,7 @@ impl VoxelInkApp {
                             let action = egui::Button::new(action_text)
                                 .min_size(egui::vec2(ui.available_width(), 38.0))
                                 .corner_radius(CONTROL_RADIUS);
-                            let response = if ready {
+                            let response = if fill_ready {
                                 with_button_palette(
                                     ui,
                                     accent_action_button_palette(self.forced_colors),
@@ -2101,12 +2159,12 @@ impl VoxelInkApp {
                             } else {
                                 ui.add_enabled(false, action)
                             };
-                            if response
-                                .on_hover_text(
-                                    "Fill every empty 3D region that cannot reach a volume boundary. The result is one Undo step.",
-                                )
-                                .clicked()
-                            {
+                            let fill_tooltip = if active_label_visible {
+                                "Fill every empty 3D region that cannot reach a volume boundary with the active label. The result is one Undo step."
+                            } else {
+                                "Show the active label before filling enclosed cavities."
+                            };
+                            if response.on_hover_text(fill_tooltip).clicked() {
                                 self.preview_notice = None;
                                 self.clear_brush_preview();
                                 if let Err(error) = self.engine.start_fill_enclosed_cavities() {
@@ -3579,6 +3637,20 @@ impl VoxelInkApp {
         if self.pending_preview.is_some() || self.edit_input_blocked() {
             return;
         }
+        if matches!(
+            request,
+            BrushPreviewRequest::Brush {
+                tool: Tool::Paint | Tool::Bridge,
+                ..
+            }
+        ) && self
+            .summary
+            .as_ref()
+            .is_some_and(|summary| !summary.active_label_visible())
+        {
+            self.preview_notice = Some("Active label is hidden — show it to edit.".into());
+            return;
+        }
         self.brush_preview_generation = self.brush_preview_generation.saturating_add(1);
         if self.brush_preview_kind.is_some()
             || self.brush_preview_target.is_some()
@@ -3860,6 +3932,15 @@ impl VoxelInkApp {
         initial_sample: PointerSample,
     ) -> bool {
         if self.stroke.is_some() || self.bridge_commit.is_some() || self.edit_input_blocked() {
+            return false;
+        }
+        if matches!(tool, Tool::Paint | Tool::Bridge)
+            && self
+                .summary
+                .as_ref()
+                .is_some_and(|summary| !summary.active_label_visible())
+        {
+            self.preview_notice = Some("Active label is hidden — show it to edit.".into());
             return false;
         }
         self.clear_brush_preview();
@@ -4160,16 +4241,7 @@ impl VoxelInkApp {
         {
             return;
         }
-        let filled = if self.forced_colors {
-            Color32::WHITE
-        } else {
-            TEAL
-        };
-        let empty = if self.forced_colors {
-            Color32::BLACK
-        } else {
-            BACKGROUND
-        };
+        let lut = self.slice_color_lut();
         let mut pixels = Vec::new();
         if pixels.try_reserve_exact(pixel_count).is_err() {
             self.error_message = Some(format!(
@@ -4182,7 +4254,7 @@ impl VoxelInkApp {
             pixels.extend(
                 slice.pixels[source..source + region.width as usize]
                     .iter()
-                    .map(|value| if *value == 0 { empty } else { filled }),
+                    .map(|&value| lut[usize::from(value)]),
             );
         }
         if let Some(texture) = self.textures.get_mut(&region.axis) {
@@ -4198,16 +4270,7 @@ impl VoxelInkApp {
         let Some(slice) = self.slices.get(&axis) else {
             return;
         };
-        let filled = if self.forced_colors {
-            Color32::WHITE
-        } else {
-            TEAL
-        };
-        let empty = if self.forced_colors {
-            Color32::BLACK
-        } else {
-            BACKGROUND
-        };
+        let lut = self.slice_color_lut();
         let pixel_count = match (slice.width as usize).checked_mul(slice.height as usize) {
             Some(pixel_count) => pixel_count,
             None => {
@@ -4222,12 +4285,7 @@ impl VoxelInkApp {
             ));
             return;
         }
-        pixels.extend(
-            slice
-                .pixels
-                .iter()
-                .map(|value| if *value == 0 { empty } else { filled }),
-        );
+        pixels.extend(slice.pixels.iter().map(|&value| lut[usize::from(value)]));
         let image = egui::ColorImage::new([slice.width as usize, slice.height as usize], pixels);
         if let Some(texture) = self.textures.get_mut(&axis) {
             if texture.size() == image.size {
@@ -4246,6 +4304,525 @@ impl VoxelInkApp {
             self.textures.insert(axis, texture);
         }
     }
+
+    fn slice_color_lut(&self) -> [Color32; 256] {
+        let empty = if self.forced_colors {
+            Color32::BLACK
+        } else {
+            BACKGROUND
+        };
+        let binary_filled = if self.forced_colors {
+            Color32::WHITE
+        } else {
+            TEAL
+        };
+        let mut lut = [empty; 256];
+        let Some(summary) = &self.summary else {
+            lut[1..].fill(binary_filled);
+            return lut;
+        };
+        if !summary.is_multilabel {
+            for entry in &summary.labels {
+                if entry.visible {
+                    lut[usize::from(entry.id)] = binary_filled;
+                }
+            }
+            return lut;
+        }
+        for entry in &summary.labels {
+            if entry.visible {
+                lut[usize::from(entry.id)] =
+                    Color32::from_rgb(entry.color[0], entry.color[1], entry.color[2]);
+            }
+        }
+        lut
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn labels_card(&mut self, ui: &mut egui::Ui, card: egui::Frame, ready: bool) {
+        let Some(summary) = self.summary.clone() else {
+            return;
+        };
+        let card_width = ui.available_width();
+        let multiple_labels = summary.labels.len() > 1;
+        let visible_count = summary.labels.iter().filter(|entry| entry.visible).count();
+        let any_hidden = visible_count < summary.labels.len();
+        let visible_mask = summary.visible_mask();
+        let supports_multilabel =
+            !matches!(summary.source_variant, SourceVariant::Binvox { version: 1 });
+        let next_free_id = next_available_label_id(&summary.labels);
+
+        let mut select_label: Option<u8> = None;
+        let mut set_visible_mask: Option<LabelMask> = None;
+        let mut set_protect: Option<bool> = None;
+        let mut add_label_request: Option<(u8, String)> = None;
+
+        let labels_card = card.show(ui, |ui| {
+            ui.set_width((card_width - card.total_margin().sum().x).max(1.0));
+            ui.horizontal(|ui| {
+                ui.strong("Labels");
+                if multiple_labels {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let response = ui
+                            .add_enabled(
+                                ready && any_hidden,
+                                egui::Button::new(egui::RichText::new("Show all").small())
+                                    .corner_radius(if self.forced_colors {
+                                        0
+                                    } else {
+                                        CONTROL_RADIUS
+                                    })
+                                    .min_size(egui::vec2(60.0, 24.0)),
+                            )
+                            .on_hover_text("Show every label in slices and the 3D view");
+                        if response.clicked() {
+                            set_visible_mask = Some(LabelMask::ALL_NONZERO);
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+
+            ui.add_enabled_ui(ready, |ui| {
+                for entry in &summary.labels {
+                    let is_active = entry.id == summary.active_label;
+                    let is_solo = multiple_labels && entry.visible && visible_count == 1;
+                    let swatch = if !summary.is_multilabel {
+                        if self.forced_colors {
+                            Color32::WHITE
+                        } else {
+                            TEAL
+                        }
+                    } else {
+                        Color32::from_rgb(entry.color[0], entry.color[1], entry.color[2])
+                    };
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 28.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if multiple_labels {
+                                let solo_response = with_button_palette(
+                                    ui,
+                                    selection_button_palette(is_solo, TEAL, self.forced_colors),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Button::new(egui::RichText::new("Solo").small())
+                                                .corner_radius(if self.forced_colors {
+                                                    0
+                                                } else {
+                                                    CONTROL_RADIUS
+                                                })
+                                                .min_size(egui::vec2(38.0, 26.0)),
+                                        )
+                                    },
+                                )
+                                .on_hover_text(if is_solo {
+                                    "Show all labels again"
+                                } else {
+                                    "Show only this label (click again to show all)"
+                                });
+                                solo_response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        is_solo,
+                                        if is_solo {
+                                            format!("Show all labels (exit solo {})", entry.name)
+                                        } else {
+                                            format!("Solo {}", entry.name)
+                                        },
+                                    )
+                                });
+                                if solo_response.clicked() {
+                                    set_visible_mask = Some(if is_solo {
+                                        LabelMask::ALL_NONZERO
+                                    } else {
+                                        LabelMask::single(entry.id)
+                                    });
+                                }
+                            }
+
+                            let eye_response = visibility_eye_button(
+                                ui,
+                                entry.visible,
+                                &entry.name,
+                                self.forced_colors,
+                            );
+                            if eye_response.clicked() {
+                                let mut next_mask = visible_mask;
+                                next_mask.set(entry.id, !entry.visible);
+                                set_visible_mask = Some(next_mask);
+                            }
+
+                            let row_width = ui.available_width().max(1.0);
+                            let select_response = label_select_button(
+                                ui,
+                                entry,
+                                swatch,
+                                is_active,
+                                row_width,
+                                self.forced_colors,
+                            );
+                            if select_response.clicked() {
+                                select_label = Some(entry.id);
+                                if !entry.visible {
+                                    let mut next_mask = visible_mask;
+                                    next_mask.insert(entry.id);
+                                    set_visible_mask = Some(next_mask);
+                                }
+                            }
+                        },
+                    );
+                }
+            });
+
+            if !summary.active_label_visible() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Active label is hidden — show it to paint, bridge, or fill cavities.",
+                        )
+                        .small()
+                        .color(if self.forced_colors {
+                            Color32::WHITE
+                        } else {
+                            YELLOW
+                        }),
+                    )
+                    .wrap(),
+                );
+            }
+
+            if multiple_labels {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let mut protect = summary.protect_other_labels;
+                ui.add_enabled_ui(ready, |ui| {
+                    if ui
+                        .checkbox(&mut protect, "Protect other labels")
+                        .on_hover_text(
+                            "When checked, Paint, Bridge, and Erase only affect empty voxels and the active label. Hidden labels are never modified.",
+                        )
+                        .changed()
+                    {
+                        set_protect = Some(protect);
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(if protect {
+                            "Paint, Bridge, and Erase only touch empty space and the active label."
+                        } else {
+                            "Paint, Bridge, and Erase can modify any visible label."
+                        })
+                        .small()
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+
+            ui.add_space(8.0);
+            if !self.adding_label {
+                let can_add = ready && supports_multilabel && next_free_id.is_some();
+                let tooltip = if !supports_multilabel {
+                    "BINVOX version 1 supports only one label; use NIfTI, VOX, or BINVOX version 2 for multiple labels"
+                } else if next_free_id.is_none() {
+                    "All 255 label IDs are already in use"
+                } else {
+                    "Add a new label to this volume"
+                };
+                if ui
+                    .add_enabled(
+                        can_add,
+                        egui::Button::new("+ Add label")
+                            .corner_radius(if self.forced_colors { 0 } else { CONTROL_RADIUS })
+                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                    )
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
+                    self.adding_label = true;
+                    self.new_label_id = next_free_id.unwrap_or(2);
+                    self.new_label_name.clear();
+                }
+            } else {
+                let mut submit = false;
+                let mut cancel = false;
+                ui.add_enabled_ui(ready, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_label_id)
+                                .range(1..=u8::MAX)
+                                .prefix("ID "),
+                        )
+                        .on_hover_text("Numeric label ID (1–255)");
+                        let name_width = ui.available_width().max(40.0);
+                        let response = ui.add_sized(
+                            egui::vec2(name_width, 26.0),
+                            egui::TextEdit::singleline(&mut self.new_label_name)
+                                .hint_text("Label name"),
+                        );
+                        if response.has_focus() {
+                            self.label_text_edit_focused = true;
+                            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
+                            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                cancel = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let id_in_use = summary
+                        .labels
+                        .iter()
+                        .any(|entry| entry.id == self.new_label_id);
+                    if id_in_use {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Label ID {} already exists.",
+                                self.new_label_id
+                            ))
+                            .small()
+                            .color(if self.forced_colors {
+                                Color32::WHITE
+                            } else {
+                                YELLOW
+                            }),
+                        );
+                    }
+                    ui.columns(2, |columns| {
+                        if columns[0]
+                            .add_enabled(
+                                !id_in_use,
+                                egui::Button::new("Add")
+                                    .min_size(egui::vec2(columns[0].available_width(), 28.0)),
+                            )
+                            .clicked()
+                        {
+                            submit = true;
+                        }
+                        if columns[1]
+                            .add(
+                                egui::Button::new("Cancel")
+                                    .min_size(egui::vec2(columns[1].available_width(), 28.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                    if submit && !id_in_use {
+                        add_label_request =
+                            Some((self.new_label_id, self.new_label_name.clone()));
+                    }
+                });
+                if cancel || add_label_request.is_some() {
+                    self.adding_label = false;
+                    self.new_label_name.clear();
+                    self.label_text_edit_focused = false;
+                }
+            }
+        });
+        labels_card.response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Label controls")
+        });
+
+        if let Some(id) = select_label {
+            self.preview_notice = None;
+            let _ = self.send_command(EngineCommand::SetActiveLabel(id));
+        }
+        if let Some(mask) = set_visible_mask {
+            self.preview_notice = None;
+            let _ = self.send_command(EngineCommand::SetVisibleLabels(mask));
+        }
+        if let Some(protect) = set_protect {
+            let _ = self.send_command(EngineCommand::SetProtectOtherLabels(protect));
+        }
+        if let Some((id, name)) = add_label_request {
+            self.preview_notice = None;
+            let _ = self.send_command(EngineCommand::AddLabel { id: Some(id), name });
+        }
+    }
+}
+
+fn label_display_changed(before: &[LabelEntry], after: &[LabelEntry]) -> bool {
+    before.len() != after.len()
+        || before.iter().zip(after).any(|(left, right)| {
+            left.id != right.id || left.color != right.color || left.visible != right.visible
+        })
+}
+
+fn next_available_label_id(labels: &[LabelEntry]) -> Option<u8> {
+    (1..=u8::MAX).find(|id| !labels.iter().any(|entry| entry.id == *id))
+}
+
+fn label_select_button(
+    ui: &mut egui::Ui,
+    entry: &LabelEntry,
+    swatch: Color32,
+    selected: bool,
+    width: f32,
+    forced_colors: bool,
+) -> egui::Response {
+    let palette = selection_button_palette(selected, swatch, forced_colors);
+    let radius = if forced_colors { 0 } else { CONTROL_RADIUS };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+    let appearance = if response.is_pointer_button_down_on() {
+        palette.active
+    } else if response.hovered() || response.has_focus() {
+        palette.hovered
+    } else {
+        palette.inactive
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius,
+        appearance.fill,
+        appearance.stroke,
+        egui::StrokeKind::Inside,
+    );
+    let swatch_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 12.0, rect.center().y),
+        egui::vec2(10.0, 10.0),
+    );
+    painter.rect(
+        swatch_rect,
+        if forced_colors { 0.0 } else { 2.0 },
+        if entry.visible {
+            swatch
+        } else {
+            translucent(swatch, 80)
+        },
+        egui::Stroke::new(
+            1.0,
+            if forced_colors {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha(96)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let text_left = swatch_rect.right() + 7.0;
+    let text_max_width = (rect.right() - 6.0 - text_left).max(1.0);
+    let text_color = if entry.visible || forced_colors {
+        appearance.text
+    } else {
+        MUTED
+    };
+    let label_text = format!("{}: {}", entry.id, entry.name);
+    let mut job = egui::text::LayoutJob::single_section(
+        label_text,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(13.0),
+            color: text_color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: text_max_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, text_color);
+
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            format!("Select label {}: {}", entry.id, entry.name),
+        )
+    });
+    let hover = format!(
+        "Label {}: {} — {} voxels{}",
+        entry.id,
+        entry.name,
+        format_count(entry.voxel_count),
+        if entry.visible { "" } else { " (hidden)" }
+    );
+    response.on_hover_text(hover)
+}
+
+fn visibility_eye_button(
+    ui: &mut egui::Ui,
+    visible: bool,
+    label_name: &str,
+    forced_colors: bool,
+) -> egui::Response {
+    let palette = selection_button_palette(false, TEAL, forced_colors);
+    let radius = if forced_colors { 0 } else { CONTROL_RADIUS };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
+    let appearance = if response.is_pointer_button_down_on() {
+        palette.active
+    } else if response.hovered() || response.has_focus() {
+        palette.hovered
+    } else {
+        palette.inactive
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius,
+        appearance.fill,
+        appearance.stroke,
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.center();
+    let icon_color = if visible {
+        if forced_colors { appearance.text } else { TEXT }
+    } else if forced_colors {
+        appearance.text
+    } else {
+        MUTED
+    };
+    let stroke = egui::Stroke::new(1.35, icon_color);
+    let left = egui::pos2(center.x - 7.0, center.y);
+    let right = egui::pos2(center.x + 7.0, center.y);
+    let top_mid = egui::pos2(center.x, center.y - 4.2);
+    let bot_mid = egui::pos2(center.x, center.y + 4.2);
+    painter.line_segment([left, top_mid], stroke);
+    painter.line_segment([top_mid, right], stroke);
+    painter.line_segment([right, bot_mid], stroke);
+    painter.line_segment([bot_mid, left], stroke);
+    if visible {
+        painter.circle_filled(center, 2.2, icon_color);
+    } else {
+        painter.line_segment(
+            [
+                egui::pos2(center.x - 6.0, center.y + 5.0),
+                egui::pos2(center.x + 6.0, center.y - 5.0),
+            ],
+            stroke,
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            visible,
+            if visible {
+                format!("Hide {label_name}")
+            } else {
+                format!("Show {label_name}")
+            },
+        )
+    });
+    response.on_hover_text(if visible {
+        format!("Hide {label_name}")
+    } else {
+        format!("Show {label_name}")
+    })
 }
 
 impl eframe::App for VoxelInkApp {
@@ -4292,19 +4869,22 @@ impl eframe::App for VoxelInkApp {
         }
         // Tool selection must precede pane input so a shortcut and edit click
         // delivered in one frame cannot start a stroke with the previous tool.
-        if !self.shortcuts_blocked() {
+        if !self.shortcuts_blocked() && !self.text_input_focused() {
             self.handle_tool_shortcuts(&ctx);
             self.handle_setting_shortcuts(&ctx);
         }
         if self.dialog.is_some() {
             ui.disable();
         }
+        self.label_text_edit_focused = false;
         self.toolbar(ui);
         self.status_bar(ui);
         self.repair_panel(ui);
         self.workspace(ui);
         self.enforce_fly_capture_invariants(&ctx);
-        self.handle_shortcuts(&ctx);
+        if !self.text_input_focused() {
+            self.handle_shortcuts(&ctx);
+        }
         self.show_prompts(&ctx);
         self.enforce_fly_capture_invariants(&ctx);
     }
@@ -5843,8 +6423,13 @@ mod tests {
             normalized_non_binary: false,
             revision: 1,
             saved_revision: 1,
+            label_table_dirty: false,
             can_undo: false,
             can_redo: false,
+            labels: Vec::new(),
+            active_label: 1,
+            protect_other_labels: true,
+            is_multilabel: false,
         };
         assert_eq!(
             suggested_save_name(&summary, DialogPurpose::SaveCopy),
