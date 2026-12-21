@@ -18,7 +18,7 @@ VoxelInk targets Windows (x64), macOS (Apple Silicon and Intel, macOS 11+), and 
 - `build.rs`: embeds `assets/voxel-ink.ico` and Windows version resources via `winresource`.
 - `tests/`: integration coverage grouped by UI, engine semantics, picking, geometry, persistence, document behavior, and performance.
 
-Preserve NIfTI affine geometry through rendering, picking, editing, and saving. Keep UI work on the application side and long-running document operations in the engine command/event pipeline. Reuse existing stroke, history, highlight, and incremental-remesh paths instead of creating parallel edit behavior. Format families are deliberately not converted during Save As.
+Preserve NIfTI affine geometry through rendering, picking, editing, and saving. Keep UI work on the application side and long-running document operations in the engine command/event pipeline. Reuse existing stroke, history, highlight, and incremental-remesh paths instead of creating parallel edit behavior. Format families are deliberately not converted during Save as.
 
 ## Behavior to preserve
 

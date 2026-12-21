@@ -153,6 +153,7 @@ pub struct Button<'a> {
     width: Option<f32>,
     height: f32,
     text_size: f32,
+    shortcut: Option<&'a str>,
 }
 
 impl<'a> Button<'a> {
@@ -167,6 +168,7 @@ impl<'a> Button<'a> {
             width: None,
             height: 28.0,
             text_size: 12.5,
+            shortcut: None,
         }
     }
 
@@ -179,6 +181,12 @@ impl<'a> Button<'a> {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// Shows `shortcut` in a keycap after the label.
+    pub fn shortcut(mut self, shortcut: &'a str) -> Self {
+        self.shortcut = Some(shortcut);
         self
     }
 
@@ -216,7 +224,18 @@ impl<'a> Button<'a> {
         let label = ui
             .painter()
             .layout_no_wrap(self.label.into(), font, theme::TEXT);
-        (label.size().x + self.icon_width() + 18.0).ceil()
+        (label.size().x + self.icon_width() + self.key_width(ui) + 18.0).ceil()
+    }
+
+    /// The width of the keycap with the gap before it.
+    fn key_width(&self, ui: &Ui) -> f32 {
+        self.shortcut.map_or(0.0, |text| {
+            ui.painter()
+                .layout_no_wrap(text.into(), FontId::monospace(10.5), theme::MUTED)
+                .size()
+                .x
+                + 18.0
+        })
     }
 }
 
@@ -238,7 +257,7 @@ impl Widget for Button<'_> {
         let radius = ui.visuals().widgets.inactive.corner_radius;
         let painter = ui.painter();
         painter.rect(rect, radius, look.fill, look.stroke, StrokeKind::Inside);
-        focus_ring(ui, &response, look.text);
+        focus_ring(ui, &response, self.palette.focus(look));
 
         if !self.show_label {
             if let Some(icon) = self.icon {
@@ -252,10 +271,10 @@ impl Widget for Button<'_> {
             FontId::proportional(self.text_size),
             look.text,
         );
-        job.wrap =
-            egui::text::TextWrapping::truncate_at_width((width - self.icon_width() - 8.0).max(8.0));
+        let extra = self.icon_width() + self.key_width(ui);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((width - extra - 8.0).max(8.0));
         let galley = painter.layout_job(job);
-        let mut x = rect.center().x - (self.icon_width() + galley.size().x) * 0.5;
+        let mut x = rect.center().x - (extra + galley.size().x) * 0.5;
         if let Some(icon) = self.icon {
             let icon_rect =
                 Rect::from_center_size(pos2(x + 7.0, rect.center().y), Vec2::splat(14.0));
@@ -264,15 +283,75 @@ impl Widget for Button<'_> {
         }
         let position = pos2(x, rect.center().y - galley.size().y * 0.5);
         painter.galley(position, galley, look.text);
+        if let Some(text) = self.shortcut {
+            paint_keycap(ui, pos2(rect.right() - 7.0, rect.center().y), text);
+        }
         response
     }
+}
+
+/// Paints a shortcut keycap whose right edge is centred on `right`.
+fn paint_keycap(ui: &Ui, right: Pos2, text: &str) {
+    let painter = ui.painter();
+    let visuals = ui.visuals();
+    let galley = painter.layout_no_wrap(text.into(), FontId::monospace(10.5), theme::MUTED);
+    let width = galley.size().x + 10.0;
+    let rect = Rect::from_center_size(pos2(right.x - width * 0.5, right.y), vec2(width, 18.0));
+    let radius = theme::RADIUS_SM.min(f32::from(visuals.window_corner_radius.nw));
+    painter.rect(
+        rect,
+        radius,
+        visuals.extreme_bg_color,
+        visuals.window_stroke,
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.center() - galley.size() * 0.5, galley, theme::MUTED);
+}
+
+/// Paints a card over the whole window while a file is dragged over it.
+pub fn drop_overlay(ctx: &egui::Context, text: &str, forced_colors: bool) {
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop"));
+    let painter = ctx.layer_painter(layer);
+    let screen = ctx.content_rect();
+    painter.rect_filled(
+        screen,
+        0.0,
+        Color32::from_rgba_unmultiplied(13, 15, 19, 214),
+    );
+    let card = egui::Align2::CENTER_CENTER.align_size_within_rect(vec2(320.0, 148.0), screen);
+    let visuals = ctx.global_style().visuals.clone();
+    let (border, color) = if forced_colors {
+        (Color32::WHITE, Color32::WHITE)
+    } else {
+        (theme::BORDER_STRONG, theme::TEXT)
+    };
+    painter.rect(
+        card,
+        visuals.window_corner_radius,
+        visuals.window_fill,
+        Stroke::new(2.0, border),
+        StrokeKind::Inside,
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(card.center() - vec2(0.0, 22.0), vec2(32.0, 32.0)),
+        Icon::FolderOpen,
+        color,
+    );
+    painter.text(
+        card.center() + vec2(0.0, 20.0),
+        egui::Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(16.0),
+        color,
+    );
 }
 
 /// Outlines the focused widget in `color`, which must stand out from its fill.
 pub fn focus_ring(ui: &Ui, response: &Response, color: Color32) {
     if response.has_focus() {
         ui.painter().rect_stroke(
-            response.rect.shrink(1.0),
+            response.rect,
             ui.visuals().widgets.inactive.corner_radius,
             Stroke::new(2.0, color),
             StrokeKind::Inside,

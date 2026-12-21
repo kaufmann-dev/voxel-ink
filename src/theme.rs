@@ -208,6 +208,7 @@ pub struct ButtonPalette {
     pub inactive: ButtonAppearance,
     pub hovered: ButtonAppearance,
     pub active: ButtonAppearance,
+    forced_colors: bool,
 }
 
 impl ButtonPalette {
@@ -221,7 +222,21 @@ impl ButtonPalette {
             inactive,
             hovered,
             active,
+            forced_colors: false,
         }
+    }
+
+    fn forced(states: [(Color32, Color32, Color32); 3]) -> Self {
+        Self {
+            forced_colors: true,
+            ..Self::new(states)
+        }
+    }
+
+    /// The colour of the focus ring on a button that looks like `look`. With forced colors only
+    /// the text is sure to stand out from the fill.
+    pub const fn focus(&self, look: ButtonAppearance) -> Color32 {
+        if self.forced_colors { look.text } else { FOCUS }
     }
 
     /// A plain button.
@@ -252,7 +267,7 @@ impl ButtonPalette {
             return Self::secondary(true);
         }
         Self::new([
-            (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY),
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, MUTED),
             (HOVERED, BORDER, TEXT),
             (SELECTED, BORDER_STRONG, TEXT),
         ])
@@ -262,12 +277,12 @@ impl ButtonPalette {
     pub fn selection(selected: bool, accent: Option<Color32>, forced_colors: bool) -> Self {
         let (black, white) = (Color32::BLACK, Color32::WHITE);
         match (forced_colors, selected, accent) {
-            (true, true, _) => Self::new([
+            (true, true, _) => Self::forced([
                 (white, white, black),
                 (black, white, white),
                 (black, white, white),
             ]),
-            (true, false, _) => Self::new([
+            (true, false, _) => Self::forced([
                 (black, white, white),
                 (white, white, black),
                 (white, white, black),
@@ -279,8 +294,8 @@ impl ButtonPalette {
             ]),
             (false, true, None) => Self::new([
                 (SELECTED, BORDER_STRONG, TEXT),
-                (SELECTED_HOVERED, MUTED, TEXT),
-                (HOVERED, MUTED, TEXT),
+                (SELECTED_HOVERED, TEXT_SECONDARY, TEXT),
+                (HOVERED, TEXT_SECONDARY, TEXT),
             ]),
             (false, false, _) => Self::new([
                 (CONTROL, BORDER_SUBTLE, TEXT),

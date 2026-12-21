@@ -5,10 +5,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/voxel-ink.ico")
             .set("ProductName", "VoxelInk")
-            .set(
-                "FileDescription",
-                "Native local-only volumetric voxel editor",
-            )
+            .set("FileDescription", "Inspect and edit volumetric voxel masks")
             .set("OriginalFilename", "voxel-ink.exe")
             .set("InternalName", "voxel-ink")
             .set("LegalCopyright", "Copyright David Kaufmann");

@@ -33,7 +33,7 @@ const CMD_KEY: &str = "Ctrl";
 
 const COMMAND_SHIFT: egui::Modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
 
-const LOGO_BYTES: &[u8] = include_bytes!("../assets/voxel-ink.png");
+const LOGO_BYTES: &[u8] = include_bytes!("../assets/emblem.png");
 const SLICE_PREVIEW_OUTLINE_WIDTH: f32 = 1.35;
 const MAX_ENGINE_EVENTS_PER_FRAME: usize = 256;
 const SLICE_POINT_SCROLL_THRESHOLD: f32 = 24.0;
@@ -58,14 +58,15 @@ const SLICE_TEXTURE_OPTIONS: TextureOptions = TextureOptions {
     mipmap_mode: None,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum GuardAction {
     OpenDialog,
+    OpenPath(PathBuf),
     CloseDocument,
     Exit,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 enum SavePromptKind {
     #[default]
     None,
@@ -419,6 +420,7 @@ pub struct VoxelInkApp {
     new_label_id: u8,
     new_label_name: String,
     label_text_edit_focused: bool,
+    window_title: String,
 }
 
 impl VoxelInkApp {
@@ -530,6 +532,7 @@ impl VoxelInkApp {
             new_label_id: 2,
             new_label_name: String::new(),
             label_text_edit_focused: false,
+            window_title: "VoxelInk".to_owned(),
         };
         if let Some(path) = initial_path {
             match app.engine.start_load(path) {
@@ -998,6 +1001,52 @@ impl VoxelInkApp {
         }
     }
 
+    fn start_load(&mut self, path: PathBuf) {
+        match self.engine.start_load(path) {
+            Ok(job_id) => {
+                self.busy.insert(job_id, BusyKind::Loading);
+            }
+            Err(error) => self.error_message = Some(error.to_string()),
+        }
+    }
+
+    /// Opens a dropped file and shows where to drop one while it is dragged over the window.
+    fn handle_drop(&mut self, ctx: &egui::Context) {
+        if self.shortcuts_blocked() {
+            return;
+        }
+        let (dropped, hovering) = ctx.input(|input| {
+            (
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .find_map(|file| file.path.clone()),
+                !input.raw.hovered_files.is_empty(),
+            )
+        });
+        if let Some(path) = dropped {
+            self.guard_or_execute(GuardAction::OpenPath(path));
+        } else if hovering {
+            ui::drop_overlay(ctx, "Drop a volume to open", self.forced_colors);
+        }
+    }
+
+    /// Shows the volume's name in the window title, with a star while it has unsaved changes.
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = self.summary.as_ref().map_or_else(
+            || "VoxelInk".to_owned(),
+            |summary| {
+                let star = if summary.is_dirty() { " *" } else { "" };
+                format!("VoxelInk — {}{star}", display_name(&summary.source_path))
+            },
+        );
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+
     fn process_dialog(&mut self) {
         let result = self
             .dialog
@@ -1016,12 +1065,7 @@ impl VoxelInkApp {
         match purpose {
             Some(DialogPurpose::Open) => {
                 self.cancel_edit_interaction();
-                match self.engine.start_load(path) {
-                    Ok(job_id) => {
-                        self.busy.insert(job_id, BusyKind::Loading);
-                    }
-                    Err(error) => self.error_message = Some(error.to_string()),
-                }
+                self.start_load(path);
             }
             Some(DialogPurpose::SaveAs) => {
                 let request = SaveRequest {
@@ -1049,7 +1093,7 @@ impl VoxelInkApp {
                 self.start_save(SaveRequest {
                     destination: path,
                     mode: SaveMode::Copy,
-                    after: original.as_ref().and_then(|request| request.after),
+                    after: original.as_ref().and_then(|request| request.after.clone()),
                     restore_prompt: original
                         .map_or(SavePromptKind::None, |request| request.restore_prompt),
                 });
@@ -1382,8 +1426,8 @@ impl VoxelInkApp {
                         self.request_overwrite(None);
                     }
                     if ui
-                        .add_enabled(ready, Button::new("Save As…", secondary).icon(Icon::SaveAs))
-                        .on_hover_text(format!("Save As ({CMD_KEY}+Shift+S)"))
+                        .add_enabled(ready, Button::new("Save as…", secondary).icon(Icon::SaveAs))
+                        .on_hover_text(format!("Save as ({CMD_KEY}+Shift+S)"))
                         .clicked()
                     {
                         self.open_save_dialog(DialogPurpose::SaveAs);
@@ -2159,7 +2203,7 @@ ui.add_space(4.0);
             .show_separator_line(true)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().interact_size.y = 20.0;
+                    ui.spacing_mut().interact_size.y = 28.0;
                     if let Some(summary) = &self.summary {
                         status_chip(
                             ui,
@@ -2226,7 +2270,11 @@ ui.add_space(4.0);
                         if self.reduced_motion {
                             ui.label("Working");
                         } else {
-                            ui.add(egui::Spinner::new().size(12.0));
+                            ui.add(
+                                egui::Spinner::new()
+                                    .size(12.0)
+                                    .color(self.color(theme::TEXT_SECONDARY)),
+                            );
                         }
                         ui.label(match kind {
                             BusyKind::Loading => "Loading…",
@@ -2285,7 +2333,7 @@ ui.add_space(4.0);
                         ui.label(egui::RichText::new("Loading volume…").size(16.0));
                         return;
                     }
-                    ui.label(egui::RichText::new("Open a voxel volume").size(17.0));
+                    ui.label(egui::RichText::new("Drop a voxel volume here").size(17.0));
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("NIfTI, BINVOX or MagicaVoxel VOX")
@@ -2293,9 +2341,11 @@ ui.add_space(4.0);
                             .color(theme::MUTED),
                     );
                     ui.add_space(14.0);
+                    let shortcut = format!("{CMD_KEY}+O");
                     let open =
                         Button::new("Open volume…", ButtonPalette::primary(self.forced_colors))
-                            .icon(Icon::FolderOpen);
+                            .icon(Icon::FolderOpen)
+                            .shortcut(&shortcut);
                     if ui.add_enabled(self.busy.is_empty(), open).clicked() {
                         self.guard_or_execute(GuardAction::OpenDialog);
                     }
@@ -3414,7 +3464,7 @@ ui.add_space(4.0);
         let primary = ButtonPalette::primary(self.forced_colors);
         let danger = ButtonPalette::danger(self.forced_colors);
         let cancel = ("Cancel", secondary, PromptChoice::Cancel);
-        let copy = ("Save a Copy…", primary, PromptChoice::SaveCopy);
+        let copy = ("Save a copy…", primary, PromptChoice::SaveCopy);
         let (title, message, choices) = match &prompt {
             Prompt::Unsaved(_) => (
                 "Save changes?",
@@ -3497,6 +3547,7 @@ ui.add_space(4.0);
         self.cancel_edit_interaction();
         match action {
             GuardAction::OpenDialog => self.open_file_dialog(),
+            GuardAction::OpenPath(path) => self.start_load(path),
             GuardAction::CloseDocument => {
                 let _ = self.send_command(EngineCommand::Close);
             }
@@ -3518,8 +3569,10 @@ ui.add_space(4.0);
         let request = SaveRequest {
             destination: summary.source_path.clone(),
             mode: SaveMode::Overwrite,
+            restore_prompt: after
+                .clone()
+                .map_or(SavePromptKind::None, SavePromptKind::Unsaved),
             after,
-            restore_prompt: after.map_or(SavePromptKind::None, SavePromptKind::Unsaved),
         };
         if summary.normalized_non_binary {
             self.prompt = Some(Prompt::Normalized(SaveRequest {
@@ -4621,7 +4674,7 @@ fn label_select_button(
         appearance.stroke,
         egui::StrokeKind::Inside,
     );
-    ui::focus_ring(ui, &response, appearance.text);
+    ui::focus_ring(ui, &response, palette.focus(appearance));
     let swatch_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 12.0, rect.center().y),
         egui::vec2(10.0, 10.0),
@@ -4712,7 +4765,7 @@ fn visibility_eye_button(
         appearance.stroke,
         egui::StrokeKind::Inside,
     );
-    ui::focus_ring(ui, &response, appearance.text);
+    ui::focus_ring(ui, &response, palette.focus(appearance));
     let center = rect.center();
     let icon_color = if visible || forced_colors {
         appearance.text
@@ -4818,6 +4871,8 @@ impl eframe::App for VoxelInkApp {
         if !self.text_input_focused() {
             self.handle_shortcuts(&ctx);
         }
+        self.handle_drop(&ctx);
+        self.update_title(&ctx);
         self.show_prompts(&ctx);
         self.enforce_fly_capture_invariants(&ctx);
     }

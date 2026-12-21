@@ -32,7 +32,7 @@ fn toolbar_exposes_names_disabled_state_focus_order_and_tool_state() {
         Some("VoxelInk logo".to_owned())
     );
     assert!(!harness.get_by_label("Open…").accesskit_node().is_disabled());
-    for label in ["Save", "Save As…", "Close", "Undo", "Redo"] {
+    for label in ["Save", "Save as…", "Close", "Undo", "Redo"] {
         assert!(
             harness.get_by_label(label).accesskit_node().is_disabled(),
             "{label} should be disabled without a document"
@@ -2123,7 +2123,7 @@ fn normalized_overwrite_requires_an_explicit_native_prompt_choice() {
             .query_by_label("Normalized non-binary source")
             .is_some()
     );
-    assert!(harness.query_by_label("Save a Copy…").is_some());
+    assert!(harness.query_by_label("Save a copy…").is_some());
     assert!(harness.query_by_label("Overwrite").is_some());
     assert!(harness.query_by_label("Cancel").is_some());
 
@@ -2282,7 +2282,7 @@ fn changed_source_surfaces_error_then_refuses_overwrite() {
     harness.get_by_label("OK").click_accesskit();
     harness.step();
     wait_for_label(&mut harness, "Source changed outside VoxelInk");
-    assert!(harness.query_by_label("Save a Copy…").is_some());
+    assert!(harness.query_by_label("Save a copy…").is_some());
     assert!(harness.query_by_label("Cancel").is_some());
     assert!(harness.query_by_label("Overwrite").is_none());
     harness.get_by_label("Cancel").click_accesskit();
@@ -3003,4 +3003,47 @@ fn start_card_gives_way_to_the_panes_and_dialogs_dismiss_with_escape() {
     harness.step();
     wait_for_label_absence(&mut harness, "Save changes?");
     harness.get_by_label("Full screen 3D");
+}
+
+#[test]
+fn a_dropped_volume_opens_after_asking_about_unsaved_changes() {
+    let directory = tempdir().unwrap();
+    let first = directory.path().join("first.binvox");
+    let second = directory.path().join("second.binvox");
+    write_binvox(&first, [2, 2, 1], &[0; 4]);
+    write_binvox(&second, [3, 2, 1], &[0; 6]);
+    let mut harness = app_harness(None);
+    harness.step();
+    harness
+        .input_mut()
+        .hovered_files
+        .push(egui::HoveredFile::default());
+    harness.step();
+    picture(&mut harness, "drop");
+    harness.input_mut().hovered_files.clear();
+
+    drop_file(&mut harness, &first);
+    wait_for_label(&mut harness, "2 × 2 × 1");
+    wait_for_enabled(&mut harness, "Save");
+    harness.key_press(egui::Key::B);
+    harness.step();
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    wait_for_label(&mut harness, "modified");
+    wait_for_enabled(&mut harness, "Save");
+
+    drop_file(&mut harness, &second);
+    wait_for_label(&mut harness, "Save changes?");
+    assert!(harness.query_by_label_contains("2 × 2 × 1").is_some());
+    harness.get_by_label("Discard").click();
+    harness.step();
+    wait_for_label(&mut harness, "3 × 2 × 1");
+}
+
+fn drop_file(harness: &mut Harness<'_, VoxelInkApp>, path: &std::path::Path) {
+    harness.input_mut().dropped_files.push(egui::DroppedFile {
+        path: Some(path.to_owned()),
+        ..Default::default()
+    });
+    harness.step();
 }

@@ -134,12 +134,12 @@ pub fn save_document(
     );
     if mode == SaveMode::Copy && targets_source {
         return Err(AppError::InvalidSaveDestination(
-            "Save a Copy must use a path other than the current source".into(),
+            "Save a copy must use a path other than the current source".into(),
         ));
     }
     if mode == SaveMode::Overwrite && !targets_source {
         return Err(AppError::InvalidSaveDestination(
-            "Overwrite must target the current source; use Save As for another path".into(),
+            "Overwrite must target the current source; use Save as for another path".into(),
         ));
     }
     let mut temporary = tempfile::Builder::new()

@@ -46,7 +46,7 @@ If you used a browser and see the warning:
 - **Windows:** choose **More info**, then **Run anyway**.
 - **macOS:** open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
 
-Open VoxelInk from your application launcher, or open a file directly:
+Open VoxelInk from your application launcher, drop a file on its window, or open one directly:
 
 ```sh
 voxel-ink /path/to/mask.nii.gz
@@ -64,7 +64,7 @@ voxel-ink /path/to/mask.nii.gz
   names), MagicaVoxel `.vox` files, and BINVOX 2 files keep their label IDs when saved.
 - Float, scaled, or out-of-range NIfTI files normalize nonzero values to `1` and warn before
   saving. BINVOX 1 stays binary (`0`/`1`).
-- **Save As** keeps the format; it does not convert between formats.
+- **Save as** keeps the format; it does not convert between formats.
 - VoxelInk refuses to overwrite a file that another program changed after you opened it.
 
 ## Tools
