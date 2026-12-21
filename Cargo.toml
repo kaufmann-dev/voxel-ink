@@ -40,7 +40,7 @@ wgpu = { version = "=29.0.1", default-features = false, features = ["metal"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
-egui_kittest = { version = "=0.35.0", default-features = false, features = ["eframe"] }
+egui_kittest = { version = "=0.35.0", default-features = false, features = ["eframe", "wgpu"] }
 
 [[bench]]
 name = "storage"
@@ -69,6 +69,8 @@ icons = ["assets/voxel-ink.png", "assets/voxel-ink.ico", "assets/voxel-ink.icns"
 out-dir = "dist"
 resources = [
     { src = "packaging/third-party-licenses.txt", target = "third-party-licenses.txt" },
+    { src = "assets/fonts/Inter-OFL.txt", target = "Inter-OFL.txt" },
+    { src = "assets/fonts/JetBrainsMono-OFL.txt", target = "JetBrainsMono-OFL.txt" },
 ]
 
 [package.metadata.packager.macos]
@@ -100,6 +102,7 @@ assets = [
     { source = "packaging/voxel-ink-mime.xml", dest = "/usr/share/mime/packages/voxel-ink.xml", mode = "644" },
     { source = "assets/voxel-ink.png", dest = "/usr/share/icons/hicolor/512x512/apps/voxel-ink.png", mode = "644" },
     { source = "packaging/third-party-licenses.txt", dest = "/usr/share/doc/voxel-ink/third-party-licenses.txt", mode = "644", doc = true },
+    { source = "assets/fonts/*-OFL.txt", dest = "/usr/share/doc/voxel-ink/", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]

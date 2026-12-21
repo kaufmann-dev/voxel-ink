@@ -21,6 +21,8 @@ use crate::{
         FlyCollisionMode, FlyMovement, FlyMovementBasis, SceneBridge, VolumePaintCallback,
         VolumeViewMode, VoxelHighlightKind, leak_compute_supported,
     },
+    theme::{self, BRIDGE_AMBER, ButtonPalette, ERASE_RED, PAINT_GREEN, TEAL, YELLOW, translucent},
+    ui::{self, Button, Icon},
     volume::{DocumentSummary, SliceAxis, SliceImage, SpatialUnits, Tool},
 };
 
@@ -32,24 +34,7 @@ const CMD_KEY: &str = "Ctrl";
 const COMMAND_SHIFT: egui::Modifiers = egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT);
 
 const LOGO_BYTES: &[u8] = include_bytes!("../assets/voxel-ink.png");
-const BACKGROUND: Color32 = Color32::BLACK;
-const SURFACE: Color32 = Color32::from_gray(8);
-const RAISED: Color32 = Color32::from_gray(24);
-const LINE: Color32 = Color32::from_gray(64);
-const TEXT: Color32 = Color32::from_gray(245);
-const MUTED: Color32 = Color32::from_gray(166);
-const SCROLL_HANDLE_IDLE: Color32 = Color32::from_gray(104);
-const SCROLL_HANDLE_HOVERED: Color32 = Color32::from_gray(166);
-const TEAL: Color32 = Color32::from_rgb(36, 200, 219);
-const TEAL_HOVERED: Color32 = Color32::from_rgb(72, 218, 232);
-const TEAL_ACTIVE: Color32 = Color32::from_rgb(24, 176, 194);
-const YELLOW: Color32 = Color32::from_rgb(255, 193, 49);
 const SLICE_PREVIEW_OUTLINE_WIDTH: f32 = 1.35;
-const PAINT_GREEN: Color32 = Color32::from_rgb(0x42, 0xd6, 0x7c);
-const ERASE_RED: Color32 = Color32::from_rgb(0xff, 0x5b, 0x45);
-const BRIDGE_AMBER: Color32 = Color32::from_rgb(0xf4, 0xa6, 0x2a);
-const CARD_RADIUS: u8 = 6;
-const CONTROL_RADIUS: u8 = 4;
 const MAX_ENGINE_EVENTS_PER_FRAME: usize = 256;
 const SLICE_POINT_SCROLL_THRESHOLD: f32 = 24.0;
 const MAX_FLY_WHEEL_DELTA_PER_FRAME: f32 = 240.0;
@@ -58,7 +43,7 @@ const REPAIR_PANEL_MIN_WIDTH: f32 = 280.0;
 const REPAIR_PANEL_MAX_WINDOW_FRACTION: f32 = 0.45;
 const REPAIR_PANEL_ABSOLUTE_MAX_WIDTH: f32 = 440.0;
 const WORKSPACE_GAP: f32 = 8.0;
-const CONTROL_MIN_HEIGHT: f32 = 30.0;
+const CONTROL_MIN_HEIGHT: f32 = 28.0;
 const PANE_HEADER_CONTROL_INSET: f32 = 5.0;
 const PANE_HEADER_CONTROL_GAP: f32 = 5.0;
 const PANE_HEADER_HEIGHT: f32 = CONTROL_MIN_HEIGHT + 2.0 * PANE_HEADER_CONTROL_INSET;
@@ -441,16 +426,18 @@ impl VoxelInkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let forced_colors = env_flag("VOXEL_INK_FORCED_COLORS");
         let reduced_motion = env_flag("VOXEL_INK_REDUCED_MOTION");
-        configure_style(&cc.egui_ctx, forced_colors, reduced_motion);
+        theme::apply(&cc.egui_ctx, forced_colors);
         let icon = eframe::icon_data::from_png_bytes(LOGO_BYTES)
             .expect("the embedded VoxelInk logo must be a valid PNG");
         let logo_image = egui::ColorImage::from_rgba_unmultiplied(
             [icon.width as usize, icon.height as usize],
             &icon.rgba,
         );
-        let logo = cc
-            .egui_ctx
-            .load_texture("voxel-ink-logo", logo_image, TextureOptions::LINEAR);
+        let logo = cc.egui_ctx.load_texture(
+            "voxel-ink-logo",
+            logo_image,
+            TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
         let gpu_renderer_available = cc.wgpu_render_state.is_some();
         let (target_format, adapter_name, leak_compute_supported) =
             cc.wgpu_render_state.as_ref().map_or_else(
@@ -1355,7 +1342,7 @@ impl VoxelInkApp {
     }
 
     fn toolbar(&mut self, root: &mut egui::Ui) {
-        let surface = self.surface_color();
+        let surface = self.fill(theme::BACKGROUND);
         egui::Panel::top("voxel-ink-toolbar")
             .frame(
                 egui::Frame::new()
@@ -1366,20 +1353,19 @@ impl VoxelInkApp {
             .show_separator_line(true)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.add(
                         egui::Image::new(&self.logo)
-                            .fit_to_exact_size(Vec2::splat(28.0))
+                            .fit_to_exact_size(Vec2::splat(22.0))
                             .alt_text("VoxelInk logo"),
                     );
-                    ui.label(egui::RichText::new("VoxelInk").size(18.0).strong());
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(2.0);
+                    let forced_colors = self.forced_colors;
+                    let secondary = ButtonPalette::secondary(forced_colors);
                     let edit_commands_ready = !self.has_edit_interaction();
                     if ui
                         .add_enabled(
                             self.busy.is_empty() && edit_commands_ready,
-                            egui::Button::new("Open…"),
+                            Button::new("Open…", secondary).icon(Icon::FolderOpen),
                         )
                         .on_hover_text(format!("Open volume ({CMD_KEY}+O)"))
                         .clicked()
@@ -1389,29 +1375,27 @@ impl VoxelInkApp {
                     let has_document = self.summary.is_some();
                     let ready = has_document && self.busy.is_empty() && edit_commands_ready;
                     if ui
-                        .add_enabled(ready, egui::Button::new("Save"))
+                        .add_enabled(ready, Button::new("Save", secondary).icon(Icon::Save))
                         .on_hover_text(format!("Save ({CMD_KEY}+S)"))
                         .clicked()
                     {
                         self.request_overwrite(None);
                     }
                     if ui
-                        .add_enabled(ready, egui::Button::new("Save As…"))
+                        .add_enabled(ready, Button::new("Save As…", secondary).icon(Icon::SaveAs))
                         .on_hover_text(format!("Save As ({CMD_KEY}+Shift+S)"))
                         .clicked()
                     {
                         self.open_save_dialog(DialogPurpose::SaveAs);
                     }
                     if ui
-                        .add_enabled(ready, egui::Button::new("Close"))
+                        .add_enabled(ready, Button::new("Close", secondary).icon(Icon::Close))
                         .on_hover_text(format!("Close volume ({CMD_KEY}+W)"))
                         .clicked()
                     {
                         self.guard_or_execute(GuardAction::CloseDocument);
                     }
-                    ui.add_space(2.0);
-                    ui.separator();
-                    ui.add_space(2.0);
+                    ui::separator(ui);
                     let can_undo = self
                         .summary
                         .as_ref()
@@ -1421,7 +1405,10 @@ impl VoxelInkApp {
                         .as_ref()
                         .is_some_and(|summary| summary.can_redo);
                     if ui
-                        .add_enabled(ready && can_undo, egui::Button::new("Undo"))
+                        .add_enabled(
+                            ready && can_undo,
+                            Button::icon_only(Icon::Undo, "Undo", forced_colors),
+                        )
                         .on_hover_text(format!("Undo ({CMD_KEY}+Z)"))
                         .clicked()
                     {
@@ -1429,7 +1416,10 @@ impl VoxelInkApp {
                         let _ = self.send_command(EngineCommand::Undo);
                     }
                     if ui
-                        .add_enabled(ready && can_redo, egui::Button::new("Redo"))
+                        .add_enabled(
+                            ready && can_redo,
+                            Button::icon_only(Icon::Redo, "Redo", forced_colors),
+                        )
                         .on_hover_text(format!("Redo ({CMD_KEY}+Shift+Z or {CMD_KEY}+Y)"))
                         .clicked()
                     {
@@ -1437,25 +1427,15 @@ impl VoxelInkApp {
                         let _ = self.send_command(EngineCommand::Redo);
                     }
                     if let Some(summary) = &self.summary {
-                        ui.add_space(8.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let name = display_name(&summary.source_path);
                             let text = if summary.is_dirty() {
-                                egui::RichText::new(format!(
-                                    "{}  • modified",
-                                    display_name(&summary.source_path)
-                                ))
-                                .color(YELLOW)
+                                egui::RichText::new(format!("{name}  • modified"))
+                                    .color(self.color(theme::WARNING))
                             } else {
-                                egui::RichText::new(display_name(&summary.source_path)).color(MUTED)
+                                egui::RichText::new(name).color(self.color(theme::TEXT_SECONDARY))
                             };
-                            egui::Frame::new()
-                                .fill(self.background_color())
-                                .stroke(egui::Stroke::new(1.0, self.line_color()))
-                                .corner_radius(CONTROL_RADIUS)
-                                .inner_margin(egui::Margin::symmetric(9, 5))
-                                .show(ui, |ui| {
-                                    ui.add(egui::Label::new(text).truncate());
-                                });
+                            ui.add(egui::Label::new(text).truncate());
                         });
                     }
                 });
@@ -1463,7 +1443,7 @@ impl VoxelInkApp {
     }
 
     fn repair_panel(&mut self, root: &mut egui::Ui) {
-        let surface = self.surface_color();
+        let surface = self.fill(theme::BACKGROUND);
         let maximum_width = (root.available_width() * REPAIR_PANEL_MAX_WINDOW_FRACTION)
             .clamp(REPAIR_PANEL_MIN_WIDTH, REPAIR_PANEL_ABSOLUTE_MAX_WIDTH);
         let panel = egui::Panel::left("voxel-ink-repair-panel")
@@ -1479,7 +1459,7 @@ impl VoxelInkApp {
             )
             .show(root, |ui| {
                 let content_style = ui.style().clone();
-                let scroll_bar_style = repair_scroll_bar_style(ui.style(), self.forced_colors);
+                let scroll_bar_style = theme::scroll_bar_style(ui.style(), self.forced_colors);
                 ui.set_style(scroll_bar_style);
                 egui::ScrollArea::vertical()
                     .id_salt("voxel-ink-repair-scroll")
@@ -1499,27 +1479,27 @@ impl VoxelInkApp {
                                 egui::RichText::new(
                                     "Choose the repair workflow that fits the volume.",
                                 )
-                                .color(MUTED),
+                                .color(theme::MUTED),
                             )
                             .wrap(),
                         );
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
 
-                        let card_width = ui.available_width();
                         let card = egui::Frame::new()
-                            .fill(self.background_color())
-                            .stroke(egui::Stroke::new(1.0, self.line_color()))
-                            .corner_radius(CARD_RADIUS)
-                            .inner_margin(egui::Margin::same(12));
+                            .fill(self.fill(theme::RAISED))
+                            .stroke(egui::Stroke::new(1.0, self.color(theme::BORDER_SUBTLE)))
+                            .corner_radius(self.radius(theme::RADIUS))
+                            .inner_margin(egui::Margin::same(10));
+                        ui::section_label(ui, "Seal openings");
+                        let card_width = ui.available_width();
                         let seal_card = card.show(ui, |ui| {
                             ui.set_width(
                                 (card_width - card.total_margin().sum().x).max(1.0),
                             );
-                            ui.strong("Seal openings");
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new("Paint missing voxels or bridge gaps.")
-                                        .color(MUTED),
+                                        .color(theme::MUTED),
                                 )
                                 .wrap(),
                             );
@@ -1555,7 +1535,6 @@ impl VoxelInkApp {
                                         self.tool = Tool::Paint;
                                     }
                                 });
-                                ui.add_space(6.0);
                                 ui.columns(2, |columns| {
                                     if selection_button(
                                         &mut columns[0],
@@ -1591,18 +1570,20 @@ impl VoxelInkApp {
 
                             if self.tool != Tool::Inspect {
                                 let brush_accent = tool_accent(self.tool);
-                                ui.add_space(12.0);
-                                ui.separator();
-                                ui.add_space(8.0);
+                                ui.add_space(4.0);
+ui::hairline(ui);
+ui.add_space(4.0);
                                 ui.add_enabled_ui(ready, |ui| {
-                                    if !self.forced_colors {
+                                    if let Some(brush_accent) =
+                                        brush_accent.filter(|_| !self.forced_colors)
+                                    {
                                         let visuals = ui.visuals_mut();
                                         visuals.selection.bg_fill = brush_accent;
                                         visuals.widgets.hovered.bg_stroke =
                                             egui::Stroke::new(1.0, brush_accent);
                                         visuals.widgets.active.bg_fill = brush_accent;
                                     }
-                                    ui.label(egui::RichText::new("Shape").small().strong());
+                                    ui.label(ui::field_text("Shape"));
                                     ui.columns(2, |columns| {
                                         if selection_button(
                                             &mut columns[0],
@@ -1628,7 +1609,7 @@ impl VoxelInkApp {
                                         }
                                     });
                                     ui.add_space(8.0);
-                                    ui.label(egui::RichText::new("Depth").small().strong());
+                                    ui.label(ui::field_text("Depth"));
                                     ui.columns(2, |columns| {
                                         if selection_button(
                                             &mut columns[0],
@@ -1658,7 +1639,7 @@ impl VoxelInkApp {
                                             "Depth applies to slice views; 3D always uses a volume brush.",
                                         )
                                         .small()
-                                        .color(MUTED),
+                                        .color(theme::MUTED),
                                     );
                                     ui.add_space(8.0);
 
@@ -1670,7 +1651,7 @@ impl VoxelInkApp {
                                         self.brush_size_unit = BrushSizeUnit::Voxels;
                                     }
                                     ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("Size (U)").small().strong());
+                                        ui.label(ui::field_text("Size (U)"));
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -1817,31 +1798,31 @@ impl VoxelInkApp {
                         }
 
                         ui.add_space(10.0);
+                        ui::section_label(ui, "3D view");
                         let card_width = ui.available_width();
                         let view_card = card.show(ui, |ui| {
                             ui.set_width(
                                 (card_width - card.total_margin().sum().x).max(1.0),
                             );
-                            ui.strong("3D view");
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(
                                         "Adjust flight movement, collision, and voxel surface detail.",
                                     )
-                                    .color(MUTED),
+                                    .color(theme::MUTED),
                                 )
                                 .wrap(),
                             );
                             ui.add_space(10.0);
 
-                            ui.label(egui::RichText::new("W/S movement").small().strong());
+                            ui.label(ui::field_text("W/S movement"));
                             let movement_basis = self.scene.fly_movement_basis();
                             ui.columns(2, |columns| {
                                 if selection_button(
                                     &mut columns[0],
                                     "Level",
                                     movement_basis == FlyMovementBasis::Level,
-                                    TEAL,
+                                    None,
                                     self.forced_colors,
                                 )
                                 .on_hover_text(
@@ -1856,7 +1837,7 @@ impl VoxelInkApp {
                                     &mut columns[1],
                                     "Free flight",
                                     movement_basis == FlyMovementBasis::ViewRelative,
-                                    TEAL,
+                                    None,
                                     self.forced_colors,
                                 )
                                 .on_hover_text(
@@ -1876,16 +1857,12 @@ impl VoxelInkApp {
                                     "W/S can change height; Space/Shift move directly along world Z."
                                 }
                             };
-                            ui.label(egui::RichText::new(movement_help).small().color(MUTED));
+                            ui.label(egui::RichText::new(movement_help).small().color(theme::MUTED));
                             ui.add_space(8.0);
 
                             let mut collide_with_voxels =
                                 self.scene.fly_collision_mode() == FlyCollisionMode::SolidVoxels;
-                            if ui
-                                .checkbox(
-                                    &mut collide_with_voxels,
-                                    "Collide with solid voxels",
-                                )
+                            if ui::checkbox(ui, &mut collide_with_voxels, "Collide with solid voxels", self.forced_colors)
                                 .on_hover_text(
                                     "Prevent the Fly camera from entering occupied voxels while allowing movement along their surfaces",
                                 )
@@ -1902,13 +1879,13 @@ impl VoxelInkApp {
                                     "Off by default; collision affects Fly movement only.",
                                 )
                                 .small()
-                                .color(MUTED),
+                                .color(theme::MUTED),
                             );
                             ui.add_space(8.0);
 
                             let speed_label = ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new("Flight speed").small().strong(),
+                                    ui::field_text("Flight speed"),
                                 )
                                 .wrap(),
                             );
@@ -1940,7 +1917,7 @@ impl VoxelInkApp {
                                         "Enter Fly once to initialize its viewpoint and speed.",
                                     )
                                     .small()
-                                    .color(MUTED),
+                                    .color(theme::MUTED),
                                 );
                             } else {
                                 ui.label(
@@ -1948,14 +1925,13 @@ impl VoxelInkApp {
                                         "The mouse wheel adjusts the same value while flying.",
                                     )
                                     .small()
-                                    .color(MUTED),
+                                    .color(theme::MUTED),
                                 );
                             }
                             ui.add_space(8.0);
 
                             let mut voxel_seams = self.scene.voxel_seams();
-                            if ui
-                                .checkbox(&mut voxel_seams, "Show voxel outlines (V)")
+                            if ui::checkbox(ui, &mut voxel_seams, "Show voxel outlines (V)", self.forced_colors)
                                 .on_hover_text(
                                     "Show antialiased voxel boundaries in both Orbit and Fly views",
                                 )
@@ -1966,13 +1942,10 @@ impl VoxelInkApp {
 
                             let mut leak_light = self.leak_light_requested;
                             if ui
-                                .add_enabled(
-                                    self.summary.is_some(),
-                                    egui::Checkbox::new(
-                                        &mut leak_light,
-                                        "Show leak light (C)",
-                                    ),
-                                )
+.add_enabled_ui(self.summary.is_some(), |ui| {
+    ui::checkbox(ui, &mut leak_light, "Show leak light (C)", self.forced_colors)
+})
+.inner
                                 .on_hover_text(
                                     "Propagate outside light through face-connected empty voxels. Yellow is nearest outside; orange, crimson, and purple are progressively farther away. Black is sealed or fully faded. Natural and accidental openings are treated alike.",
                                 )
@@ -2077,7 +2050,7 @@ impl VoxelInkApp {
                                         }
                                     })
                                     .small()
-                                    .color(MUTED),
+                                    .color(theme::MUTED),
                                 );
                             }
                             if !self.leak_light_requested
@@ -2107,7 +2080,7 @@ impl VoxelInkApp {
                                         LeakLightStatus::Off => unreachable!(),
                                     })
                                     .small()
-                                    .color(MUTED),
+                                    .color(theme::MUTED),
                                 );
                             }
                         });
@@ -2120,18 +2093,18 @@ impl VoxelInkApp {
                         });
 
                         ui.add_space(10.0);
+                        ui::section_label(ui, "Fill interior");
                         let card_width = ui.available_width();
                         let fill_card = card.show(ui, |ui| {
                             ui.set_width(
                                 (card_width - card.total_margin().sum().x).max(1.0),
                             );
-                            ui.strong("Fill interior");
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(
                                         "Fill empty regions that cannot reach a volume boundary.",
                                     )
-                                    .color(MUTED),
+                                    .color(theme::MUTED),
                                 )
                                 .wrap(),
                             );
@@ -2141,26 +2114,12 @@ impl VoxelInkApp {
                                 .as_ref()
                                 .is_none_or(DocumentSummary::active_label_visible);
                             let fill_ready = ready && active_label_visible;
-                            let mut action_text =
-                                egui::RichText::new("Fill enclosed cavities").strong();
-                            if let Some(color) = cavity_fill_action_text_color(
-                                fill_ready,
-                                self.forced_colors,
-                            ) {
-                                action_text = action_text.color(color);
-                            }
-                            let action = egui::Button::new(action_text)
-                                .min_size(egui::vec2(ui.available_width(), 38.0))
-                                .corner_radius(CONTROL_RADIUS);
-                            let response = if fill_ready {
-                                with_button_palette(
-                                    ui,
-                                    accent_action_button_palette(self.forced_colors),
-                                    |ui| ui.add(action),
-                                )
-                            } else {
-                                ui.add_enabled(false, action)
-                            };
+                            let action = Button::new(
+                                "Fill enclosed cavities",
+                                ButtonPalette::primary(self.forced_colors),
+                            )
+                            .width(ui.available_width());
+                            let response = ui.add_enabled(fill_ready, action);
                             let fill_tooltip = if active_label_visible {
                                 "Fill every empty 3D region that cannot reach a volume boundary with the active label. The result is one Undo step."
                             } else {
@@ -2189,17 +2148,18 @@ impl VoxelInkApp {
     }
 
     fn status_bar(&mut self, root: &mut egui::Ui) {
-        let surface = self.surface_color();
+        let surface = self.fill(theme::BACKGROUND);
         egui::Panel::bottom("voxel-ink-status")
             .frame(
                 egui::Frame::new()
                     .fill(surface)
                     .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show_separator_line(true)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 20.0;
                     if let Some(summary) = &self.summary {
                         status_chip(
                             ui,
@@ -2226,23 +2186,35 @@ impl VoxelInkApp {
                             self.forced_colors,
                         );
                         if summary.normalized_non_binary {
-                            ui.colored_label(YELLOW, "non-binary source normalized; save required");
+                            ui.colored_label(
+                                self.color(theme::WARNING),
+                                "non-binary source normalized; save required",
+                            );
                         }
                     } else {
-                        ui.label("Open a NIfTI, BINVOX, or VOX volume to begin");
+                        ui.label(ui::field_text(
+                            "Open a NIfTI, BINVOX, or VOX volume to begin",
+                        ));
                     }
                     if let Some(notice) = &self.preview_notice {
-                        ui.colored_label(YELLOW, notice);
+                        ui.colored_label(self.color(theme::WARNING), notice);
                     }
                     if let Some(notice) = &self.bridge_notice {
-                        ui.colored_label(YELLOW, notice);
+                        ui.colored_label(self.color(theme::WARNING), notice);
                     }
                     if self.mesh_preview_failed {
-                        ui.colored_label(YELLOW, "3D preview paused at its memory limit");
+                        ui.colored_label(
+                            self.color(theme::WARNING),
+                            "3D preview paused at its memory limit",
+                        );
                         if ui
                             .add_enabled(
                                 !self.has_edit_interaction(),
-                                egui::Button::new("Retry 3D preview"),
+                                Button::new(
+                                    "Retry 3D preview",
+                                    ButtonPalette::secondary(self.forced_colors),
+                                )
+                                .compact(),
                             )
                             .clicked()
                             && self.send_command(EngineCommand::RebuildPreview)
@@ -2254,21 +2226,29 @@ impl VoxelInkApp {
                         if self.reduced_motion {
                             ui.label("Working");
                         } else {
-                            ui.spinner();
+                            ui.add(egui::Spinner::new().size(12.0));
                         }
                         ui.label(match kind {
                             BusyKind::Loading => "Loading…",
                             BusyKind::Saving => "Saving…",
                             BusyKind::FillingCavities => "Finding enclosed cavities…",
                         });
-                        if ui.button("Cancel").clicked() {
+                        if ui
+                            .add(
+                                Button::new("Cancel", ButtonPalette::secondary(self.forced_colors))
+                                    .compact(),
+                            )
+                            .clicked()
+                        {
                             self.engine.cancel_job(job_id);
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&self.adapter_name).color(MUTED).small(),
+                                egui::RichText::new(&self.adapter_name)
+                                    .color(theme::MUTED)
+                                    .small(),
                             )
                             .truncate(),
                         );
@@ -2277,9 +2257,56 @@ impl VoxelInkApp {
             });
     }
 
+    /// The start card, shown in place of the panes until a volume is open.
+    fn start_card(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        let loading = self
+            .busy
+            .values()
+            .any(|kind| matches!(kind, BusyKind::Loading));
+        let size = egui::vec2(
+            456.0_f32.min(area.width() - 32.0),
+            if loading { 140.0 } else { 224.0 },
+        );
+        let card = egui::Align2::CENTER_CENTER.align_size_within_rect(size, area);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+            ui::card_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                    ui.painter().image(
+                        self.logo.id(),
+                        logo_rect,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.add_space(10.0);
+                    if loading {
+                        ui.label(egui::RichText::new("Loading volume…").size(16.0));
+                        return;
+                    }
+                    ui.label(egui::RichText::new("Open a voxel volume").size(17.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("NIfTI, BINVOX or MagicaVoxel VOX")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(14.0);
+                    let open =
+                        Button::new("Open volume…", ButtonPalette::primary(self.forced_colors))
+                            .icon(Icon::FolderOpen);
+                    if ui.add_enabled(self.busy.is_empty(), open).clicked() {
+                        self.guard_or_execute(GuardAction::OpenDialog);
+                    }
+                });
+            });
+        });
+    }
+
     fn workspace(&mut self, root: &mut egui::Ui) {
         self.pane_keyboard_focus = false;
-        let background = self.background_color();
+        let background = self.fill(theme::WELL);
         let dialog_open = self.dialog.is_some();
         egui::CentralPanel::default()
             .frame(
@@ -2292,6 +2319,10 @@ impl VoxelInkApp {
                     ui.disable();
                 }
                 let rect = ui.max_rect();
+                if self.summary.is_none() {
+                    self.start_card(ui, rect);
+                    return;
+                }
                 let mut actions = FrameStrokeActions::default();
                 match self.maximized_pane {
                     Some(WorkspacePane::Slice(axis)) => {
@@ -2457,13 +2488,9 @@ impl VoxelInkApp {
 
         let splitter_color = |response: &egui::Response| {
             if response.hovered() || response.dragged() || response.has_focus() {
-                if self.forced_colors {
-                    Color32::WHITE
-                } else {
-                    TEAL
-                }
+                self.color(theme::FOCUS)
             } else {
-                self.line_color()
+                self.color(theme::BORDER)
             }
         };
         ui.painter().rect_filled(
@@ -2485,17 +2512,33 @@ impl VoxelInkApp {
         grid
     }
 
+    /// Paints a pane: a black canvas, a header strip and the hairlines around both.
+    fn paint_pane_frame(&self, painter: &egui::Painter, pane: egui::Rect, header: egui::Rect) {
+        let radius = self.radius(theme::RADIUS) as u8;
+        let line = egui::Stroke::new(1.0, self.color(theme::BORDER_SUBTLE));
+        painter.rect_filled(pane, radius, theme::CANVAS);
+        painter.rect_filled(
+            header,
+            egui::CornerRadius {
+                nw: radius,
+                ne: radius,
+                sw: 0,
+                se: 0,
+            },
+            self.fill(theme::BACKGROUND),
+        );
+        painter.hline(header.x_range(), header.bottom(), line);
+        painter.rect_stroke(pane, radius, line, egui::StrokeKind::Inside);
+    }
+
     fn slice_pane(&mut self, ui: &mut egui::Ui, axis: SliceAxis, actions: &mut FrameStrokeActions) {
         let pane_rect = ui.max_rect();
-        ui.painter()
-            .rect_filled(pane_rect, CARD_RADIUS, self.background_color());
         let header_rect = egui::Rect::from_min_max(
             pane_rect.min,
             egui::pos2(pane_rect.right(), pane_rect.top() + PANE_HEADER_HEIGHT),
         );
         let header_controls = header_rect.shrink(PANE_HEADER_CONTROL_INSET);
-        ui.painter()
-            .rect_filled(header_rect, CARD_RADIUS, self.background_color());
+        self.paint_pane_frame(ui.painter(), pane_rect, header_rect);
         let title = match axis {
             SliceAxis::Axial => "Axial",
             SliceAxis::Coronal => "Coronal",
@@ -2512,64 +2555,66 @@ impl VoxelInkApp {
         let last_coordinate = self.summary.as_ref().map_or(0, |summary| {
             summary.dimensions[axis.normal_axis()].saturating_sub(1)
         });
-        ui.painter().text(
-            egui::pos2(pane_rect.left() + 9.0, header_rect.center().y),
+        let plane_color = self.color(theme::plane_color(axis));
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(pane_rect.left() + 9.0, header_rect.center().y - 6.0),
+                egui::vec2(3.0, 12.0),
+            ),
+            self.radius(1.5),
+            plane_color,
+        );
+        let title_rect = ui.painter().text(
+            egui::pos2(pane_rect.left() + 18.0, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
             title,
-            egui::FontId::proportional(14.0),
-            TEXT,
+            egui::FontId::proportional(12.5),
+            plane_color,
         );
         ui.painter().text(
-            egui::pos2(pane_rect.left() + 72.0, header_rect.center().y),
+            egui::pos2(title_rect.right() + 10.0, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
             format!("{coordinate} / {last_coordinate}"),
-            egui::FontId::proportional(12.0),
-            MUTED,
+            egui::FontId::monospace(11.5),
+            self.color(theme::MUTED),
         );
         let pane = WorkspacePane::Slice(axis);
         let maximized = self.maximized_pane == Some(pane);
-        let maximize_label = if maximized {
-            "Restore".to_owned()
-        } else {
-            "Expand".to_owned()
-        };
-        let button_width = 68.0;
+        let button_size = egui::vec2(header_controls.height(), header_controls.height());
         let button_rect = egui::Rect::from_min_size(
             egui::pos2(
-                header_controls.right() - button_width,
+                header_controls.right() - button_size.x,
                 header_controls.top(),
             ),
-            egui::vec2(button_width, header_controls.height()),
+            button_size,
         );
+        let (maximize_icon, maximize_name) = if maximized {
+            (Icon::Restore, "Restore four views".to_owned())
+        } else {
+            (Icon::Maximize, format!("Full screen {title}"))
+        };
         let maximize_response = ui
-            .put(button_rect, egui::Button::new(maximize_label))
+            .put(
+                button_rect,
+                Button::icon_only(maximize_icon, &maximize_name, self.forced_colors),
+            )
             .on_hover_text(if maximized {
                 "Return to the four-view layout (Esc)"
             } else {
                 "Use the full workspace for this view"
             });
-        maximize_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                if maximized {
-                    "Restore four views".to_owned()
-                } else {
-                    format!("Full screen {title}")
-                },
-            )
-        });
         if maximize_response.clicked() {
             self.active_slice = axis;
             self.set_maximized_pane(if maximized { None } else { Some(pane) });
             return;
         }
-        let fit_button_rect = egui::Rect::from_min_size(
-            egui::pos2(button_rect.left() - 47.0, header_controls.top()),
-            egui::vec2(42.0, header_controls.height()),
-        );
+        let fit_button_rect =
+            button_rect.translate(egui::vec2(-button_size.x - PANE_HEADER_CONTROL_GAP, 0.0));
         if ui
-            .put(fit_button_rect, egui::Button::new("Fit"))
+            .put(
+                fit_button_rect,
+                Button::icon_only(Icon::Fit, "Fit", self.forced_colors),
+            )
             .on_hover_text("Fit the complete slice in this pane")
             .clicked()
             && let Some(view) = self.slice_views.get_mut(&axis)
@@ -2612,7 +2657,7 @@ impl VoxelInkApp {
                 egui::Align2::CENTER_CENTER,
                 "No volume",
                 egui::FontId::proportional(14.0),
-                MUTED,
+                theme::MUTED,
             );
             return;
         };
@@ -2681,7 +2726,7 @@ impl VoxelInkApp {
             self.pane_keyboard_focus = true;
             content_painter.rect_stroke(
                 image_rect,
-                CONTROL_RADIUS,
+                self.radius(theme::RADIUS_SM),
                 egui::Stroke::new(
                     2.0,
                     if self.forced_colors {
@@ -2886,58 +2931,48 @@ impl VoxelInkApp {
 
     fn volume_pane(&mut self, ui: &mut egui::Ui, actions: &mut FrameStrokeActions) {
         let pane_rect = ui.max_rect();
-        ui.painter()
-            .rect_filled(pane_rect, CARD_RADIUS, self.background_color());
         let header_rect = egui::Rect::from_min_max(
             pane_rect.min,
             egui::pos2(pane_rect.right(), pane_rect.top() + PANE_HEADER_HEIGHT),
         );
         let header_controls = header_rect.shrink(PANE_HEADER_CONTROL_INSET);
-        ui.painter()
-            .rect_filled(header_rect, CARD_RADIUS, self.background_color());
+        self.paint_pane_frame(ui.painter(), pane_rect, header_rect);
         let pane = WorkspacePane::Volume3D;
         let maximized = self.maximized_pane == Some(pane);
-        let maximize_label = if maximized { "Restore" } else { "Expand" };
-        let maximize_width = 68.0;
+        let button_size = egui::vec2(header_controls.height(), header_controls.height());
         let maximize_rect = egui::Rect::from_min_size(
             egui::pos2(
-                header_controls.right() - maximize_width,
+                header_controls.right() - button_size.x,
                 header_controls.top(),
             ),
-            egui::vec2(maximize_width, header_controls.height()),
+            button_size,
         );
+        let (maximize_icon, maximize_name) = if maximized {
+            (Icon::Restore, "Restore four views")
+        } else {
+            (Icon::Maximize, "Full screen 3D")
+        };
         let maximize_response = ui
-            .put(maximize_rect, egui::Button::new(maximize_label))
+            .put(
+                maximize_rect,
+                Button::icon_only(maximize_icon, maximize_name, self.forced_colors),
+            )
             .on_hover_text(if maximized {
                 "Return to the four-view layout (Esc)"
             } else {
                 "Use the full workspace for the 3D view"
             });
-        maximize_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                if maximized {
-                    "Restore four views"
-                } else {
-                    "Full screen 3D"
-                },
-            )
-        });
         if maximize_response.clicked() {
             self.set_maximized_pane(if maximized { None } else { Some(pane) });
             return;
         }
-        let reset_width = 58.0;
-        let reset_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                maximize_rect.left() - reset_width - PANE_HEADER_CONTROL_GAP,
-                header_controls.top(),
-            ),
-            egui::vec2(reset_width, header_controls.height()),
-        );
+        let reset_rect =
+            maximize_rect.translate(egui::vec2(-button_size.x - PANE_HEADER_CONTROL_GAP, 0.0));
         let reset_response = ui
-            .put(reset_rect, egui::Button::new("Reset"))
+            .put(
+                reset_rect,
+                Button::icon_only(Icon::Reset, "Reset view (Home)", self.forced_colors),
+            )
             .on_hover_text(match self.scene.view_mode() {
                 VolumeViewMode::Orbit => {
                     "Center the volume and restore the default rotation and zoom (Home in captured Fly)"
@@ -2946,9 +2981,6 @@ impl VoxelInkApp {
                     "Return to the initial Fly viewpoint and movement speed (Home)"
                 }
             });
-        reset_response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Reset view (Home)")
-        });
         if reset_response.clicked() {
             self.scene.reset_view();
         }
@@ -2968,51 +3000,25 @@ impl VoxelInkApp {
         );
         let current_mode = self.scene.view_mode();
         let orbit_selected = current_mode == VolumeViewMode::Orbit;
-        let orbit_text = if orbit_selected {
-            egui::RichText::new("Orbit").color(Color32::BLACK)
-        } else {
-            egui::RichText::new("Orbit")
-        };
-        let orbit_response = with_button_palette(
-            ui,
-            view_mode_button_palette(orbit_selected, self.forced_colors),
-            |ui| ui.put(orbit_rect, egui::Button::new(orbit_text).truncate()),
+        let orbit_response = ui.put(
+            orbit_rect,
+            view_mode_button("Orbit", "Orbit view", orbit_selected, self.forced_colors)
+                .width(orbit_width),
         );
-        orbit_response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::Button,
-                true,
-                current_mode == VolumeViewMode::Orbit,
-                "Orbit view",
-            )
-        });
         let mut fly_builder = egui::UiBuilder::new().max_rect(fly_rect);
         if self.summary.is_none() {
             fly_builder = fly_builder.disabled();
         }
         let fly_selected = current_mode == VolumeViewMode::Fly;
-        let fly_text = if fly_selected {
-            egui::RichText::new("Fly").color(Color32::BLACK)
-        } else {
-            egui::RichText::new("Fly")
-        };
         let fly_response = ui
             .scope_builder(fly_builder, |ui| {
-                with_button_palette(
-                    ui,
-                    view_mode_button_palette(fly_selected, self.forced_colors),
-                    |ui| ui.put(fly_rect, egui::Button::new(fly_text).truncate()),
+                ui.put(
+                    fly_rect,
+                    view_mode_button("Fly", "Fly view", fly_selected, self.forced_colors)
+                        .width(fly_width),
                 )
             })
             .inner;
-        fly_response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::Button,
-                self.summary.is_some(),
-                current_mode == VolumeViewMode::Fly,
-                "Fly view",
-            )
-        });
         if orbit_response.clicked() {
             self.select_volume_view_mode(ui.ctx(), VolumeViewMode::Orbit);
         } else if fly_response.clicked() && self.summary.is_some() {
@@ -3026,8 +3032,8 @@ impl VoxelInkApp {
             } else {
                 "3D View"
             },
-            egui::FontId::proportional(14.0),
-            TEXT,
+            egui::FontId::proportional(12.5),
+            self.color(theme::TEXT),
         );
         let content = egui::Rect::from_min_max(
             egui::pos2(
@@ -3036,27 +3042,20 @@ impl VoxelInkApp {
             ),
             pane_rect.max - egui::vec2(PANE_CONTENT_INSET, PANE_CONTENT_INSET),
         );
-        ui.painter().rect_filled(
-            content,
-            CONTROL_RADIUS,
-            if self.scene.leak_light()
-                && (!self.gpu_renderer_available || self.scene.leak_distance_ready())
-            {
-                Color32::BLACK
-            } else {
-                self.background_color()
-            },
-        );
+        ui.painter()
+            .rect_filled(content, self.radius(theme::RADIUS_SM), theme::CANVAS);
         self.scene
             .set_aspect(content.width() / content.height().max(1.0));
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-            content,
-            VolumePaintCallback::new(
-                self.scene.clone(),
-                self.target_format,
-                self.leak_compute_supported,
-            ),
-        ));
+        if self.gpu_renderer_available {
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                content,
+                VolumePaintCallback::new(
+                    self.scene.clone(),
+                    self.target_format,
+                    self.leak_compute_supported,
+                ),
+            ));
+        }
         let response = ui.interact(
             content,
             ui.id().with("3d-volume-editor"),
@@ -3136,16 +3135,17 @@ impl VoxelInkApp {
             );
             ui.painter().rect_filled(
                 capture_rect,
-                CONTROL_RADIUS,
-                if self.forced_colors {
-                    Color32::BLACK
-                } else {
-                    Color32::from_black_alpha(196)
-                },
+                self.radius(theme::RADIUS_SM),
+                self.fill(theme::OVERLAY_BG),
             );
             let capture_response = ui.put(
                 capture_rect,
-                egui::Label::new(egui::RichText::new(capture_text).color(TEXT).small()).truncate(),
+                egui::Label::new(
+                    egui::RichText::new(capture_text)
+                        .color(self.color(theme::TEXT))
+                        .small(),
+                )
+                .truncate(),
             );
             capture_response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Label, true, capture_text)
@@ -3155,7 +3155,7 @@ impl VoxelInkApp {
             self.pane_keyboard_focus = true;
             ui.painter().rect_stroke(
                 content,
-                CONTROL_RADIUS,
+                self.radius(theme::RADIUS_SM),
                 egui::Stroke::new(
                     2.0,
                     if self.forced_colors {
@@ -3395,15 +3395,14 @@ impl VoxelInkApp {
             return;
         }
         if let Some(message) = self.error_message.clone() {
-            let response = egui::Modal::new(egui::Id::new("voxel-ink-error")).show(ctx, |ui| {
-                ui.set_min_width(380.0);
-                ui.heading("VoxelInk could not complete the operation");
-                ui.add_space(8.0);
-                ui.label(message);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| ui.button("OK").clicked()).inner
-            });
-            if response.inner || response.should_close() {
+            let response = ui::modal(
+                ctx,
+                "VoxelInk could not complete the operation",
+                &message,
+                &[("OK", ButtonPalette::primary(self.forced_colors))],
+                self.forced_colors,
+            );
+            if response.clicked.is_some() || response.dismissed {
                 self.error_message = None;
             }
             return;
@@ -3411,71 +3410,46 @@ impl VoxelInkApp {
         let Some(prompt) = self.prompt.clone() else {
             return;
         };
-        let response = egui::Modal::new(egui::Id::new("voxel-ink-prompt")).show(ctx, |ui| {
-            ui.set_min_width(390.0);
-            match &prompt {
-                Prompt::Unsaved(_) => {
-                    ui.heading("Save changes?");
-                    ui.label("This volume has unsaved changes.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
-                            Some(PromptChoice::Save)
-                        } else if ui.button("Discard").clicked() {
-                            Some(PromptChoice::Discard)
-                        } else if ui.button("Cancel").clicked() {
-                            Some(PromptChoice::Cancel)
-                        } else {
-                            None
-                        }
-                    })
-                    .inner
-                }
-                Prompt::Normalized(request) => {
-                    ui.heading("Normalized non-binary source");
-                    ui.label(if request.mode == SaveMode::SaveAs {
-                        "The saved file will contain canonical binary occupancy."
-                    } else {
-                        "Saving will replace the source values with canonical binary occupancy."
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Save a Copy…").clicked() {
-                            Some(PromptChoice::SaveCopy)
-                        } else if ui
-                            .button(if request.mode == SaveMode::SaveAs {
-                                "Save"
-                            } else {
-                                "Overwrite"
-                            })
-                            .clicked()
-                        {
-                            Some(PromptChoice::Overwrite)
-                        } else if ui.button("Cancel").clicked() {
-                            Some(PromptChoice::Cancel)
-                        } else {
-                            None
-                        }
-                    })
-                    .inner
-                }
-                Prompt::SourceChanged(_) => {
-                    ui.heading("Source changed outside VoxelInk");
-                    ui.label("VoxelInk will not overwrite a changed, replaced, or deleted source.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Save a Copy…").clicked() {
-                            Some(PromptChoice::SaveCopy)
-                        } else if ui.button("Cancel").clicked() {
-                            Some(PromptChoice::Cancel)
-                        } else {
-                            None
-                        }
-                    })
-                    .inner
-                }
-            }
-        });
+        let secondary = ButtonPalette::secondary(self.forced_colors);
+        let primary = ButtonPalette::primary(self.forced_colors);
+        let danger = ButtonPalette::danger(self.forced_colors);
+        let cancel = ("Cancel", secondary, PromptChoice::Cancel);
+        let copy = ("Save a Copy…", primary, PromptChoice::SaveCopy);
+        let (title, message, choices) = match &prompt {
+            Prompt::Unsaved(_) => (
+                "Save changes?",
+                "This volume has unsaved changes.",
+                vec![
+                    cancel,
+                    ("Discard", danger, PromptChoice::Discard),
+                    ("Save", primary, PromptChoice::Save),
+                ],
+            ),
+            Prompt::Normalized(request) if request.mode == SaveMode::SaveAs => (
+                "Normalized non-binary source",
+                "The saved file will contain canonical binary occupancy.",
+                vec![cancel, ("Save", secondary, PromptChoice::Overwrite), copy],
+            ),
+            Prompt::Normalized(_) => (
+                "Normalized non-binary source",
+                "Saving will replace the source values with canonical binary occupancy.",
+                vec![cancel, ("Overwrite", danger, PromptChoice::Overwrite), copy],
+            ),
+            Prompt::SourceChanged(_) => (
+                "Source changed outside VoxelInk",
+                "VoxelInk will not overwrite a changed, replaced, or deleted source.",
+                vec![cancel, copy],
+            ),
+        };
+        let buttons: Vec<_> = choices
+            .iter()
+            .map(|&(label, palette, _)| (label, palette))
+            .collect();
+        let response = ui::modal(ctx, title, message, &buttons, self.forced_colors);
         let choice = response
-            .inner
-            .or_else(|| response.should_close().then_some(PromptChoice::Cancel));
+            .clicked
+            .map(|index| choices[index].2)
+            .or_else(|| response.dismissed.then_some(PromptChoice::Cancel));
         if let Some(choice) = choice {
             self.apply_prompt_choice(prompt, choice);
         }
@@ -4075,28 +4049,26 @@ impl VoxelInkApp {
         edit_id
     }
 
-    const fn background_color(&self) -> Color32 {
-        if self.forced_colors {
-            Color32::BLACK
-        } else {
-            BACKGROUND
-        }
-    }
-
-    const fn surface_color(&self) -> Color32 {
-        if self.forced_colors {
-            Color32::BLACK
-        } else {
-            SURFACE
-        }
-    }
-
-    const fn line_color(&self) -> Color32 {
+    /// `color`, or white where forced colors replace the palette.
+    const fn color(&self, color: Color32) -> Color32 {
         if self.forced_colors {
             Color32::WHITE
         } else {
-            LINE
+            color
         }
+    }
+
+    /// `fill`, or black where forced colors replace the palette.
+    const fn fill(&self, fill: Color32) -> Color32 {
+        if self.forced_colors {
+            Color32::BLACK
+        } else {
+            fill
+        }
+    }
+
+    const fn radius(&self, radius: f32) -> f32 {
+        if self.forced_colors { 0.0 } else { radius }
     }
 
     fn start_save(&mut self, request: SaveRequest) {
@@ -4308,17 +4280,8 @@ impl VoxelInkApp {
     }
 
     fn slice_color_lut(&self) -> [Color32; 256] {
-        let empty = if self.forced_colors {
-            Color32::BLACK
-        } else {
-            BACKGROUND
-        };
-        let binary_filled = if self.forced_colors {
-            Color32::WHITE
-        } else {
-            TEAL
-        };
-        let mut lut = [empty; 256];
+        let binary_filled = self.color(TEAL);
+        let mut lut = [theme::CANVAS; 256];
         let Some(summary) = &self.summary else {
             lut[1..].fill(binary_filled);
             return lut;
@@ -4359,42 +4322,36 @@ impl VoxelInkApp {
         let mut set_protect: Option<bool> = None;
         let mut add_label_request: Option<(u8, String)> = None;
 
+        ui::section_label(ui, "Labels");
         let labels_card = card.show(ui, |ui| {
             ui.set_width((card_width - card.total_margin().sum().x).max(1.0));
-            ui.horizontal(|ui| {
-                ui.strong("Labels");
-                if multiple_labels {
+            if multiple_labels {
+                ui.horizontal(|ui| {
+                    ui.label(ui::field_text(&format!(
+                        "{visible_count} of {} visible",
+                        summary.labels.len()
+                    )));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let response = ui
-                            .add_enabled(
-                                ready && any_hidden,
-                                egui::Button::new(egui::RichText::new("Show all").small())
-                                    .corner_radius(if self.forced_colors {
-                                        0
-                                    } else {
-                                        CONTROL_RADIUS
-                                    })
-                                    .min_size(egui::vec2(60.0, 24.0)),
-                            )
-                            .on_hover_text("Show every label in slices and the 3D view");
-                        if response.clicked() {
+                        let show_all =
+                            Button::new("Show all", ButtonPalette::secondary(self.forced_colors))
+                                .compact();
+                        if ui
+                            .add_enabled(ready && any_hidden, show_all)
+                            .on_hover_text("Show every label in slices and the 3D view")
+                            .clicked()
+                        {
                             set_visible_mask = Some(LabelMask::ALL_NONZERO);
                         }
                     });
-                }
-            });
-            ui.add_space(6.0);
+                });
+            }
 
             ui.add_enabled_ui(ready, |ui| {
                 for entry in &summary.labels {
                     let is_active = entry.id == summary.active_label;
                     let is_solo = multiple_labels && entry.visible && visible_count == 1;
                     let swatch = if !summary.is_multilabel {
-                        if self.forced_colors {
-                            Color32::WHITE
-                        } else {
-                            TEAL
-                        }
+                        self.color(TEAL)
                     } else {
                         Color32::from_rgb(entry.color[0], entry.color[1], entry.color[2])
                     };
@@ -4405,38 +4362,25 @@ impl VoxelInkApp {
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if multiple_labels {
-                                let solo_response = with_button_palette(
-                                    ui,
-                                    selection_button_palette(is_solo, TEAL, self.forced_colors),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Button::new(egui::RichText::new("Solo").small())
-                                                .corner_radius(if self.forced_colors {
-                                                    0
-                                                } else {
-                                                    CONTROL_RADIUS
-                                                })
-                                                .min_size(egui::vec2(38.0, 26.0)),
-                                        )
-                                    },
-                                )
-                                .on_hover_text(if is_solo {
-                                    "Show all labels again"
+                                let solo_name = if is_solo {
+                                    format!("Show all labels (exit solo {})", entry.name)
                                 } else {
-                                    "Show only this label (click again to show all)"
-                                });
-                                solo_response.widget_info(|| {
-                                    egui::WidgetInfo::selected(
-                                        egui::WidgetType::Button,
-                                        ui.is_enabled(),
-                                        is_solo,
-                                        if is_solo {
-                                            format!("Show all labels (exit solo {})", entry.name)
-                                        } else {
-                                            format!("Solo {}", entry.name)
-                                        },
+                                    format!("Solo {}", entry.name)
+                                };
+                                let palette =
+                                    ButtonPalette::selection(is_solo, None, self.forced_colors);
+                                let solo_response = ui
+                                    .add(
+                                        Button::new("Solo", palette)
+                                            .name(&solo_name)
+                                            .selected(is_solo)
+                                            .compact(),
                                     )
-                                });
+                                    .on_hover_text(if is_solo {
+                                        "Show all labels again"
+                                    } else {
+                                        "Show only this label (click again to show all)"
+                                    });
                                 if solo_response.clicked() {
                                     set_visible_mask = Some(if is_solo {
                                         LabelMask::ALL_NONZERO
@@ -4488,24 +4432,19 @@ impl VoxelInkApp {
                             "Active label is hidden — show it to paint, bridge, or fill cavities.",
                         )
                         .small()
-                        .color(if self.forced_colors {
-                            Color32::WHITE
-                        } else {
-                            YELLOW
-                        }),
+                        .color(self.color(theme::WARNING)),
                     )
                     .wrap(),
                 );
             }
 
             if multiple_labels {
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+ui::hairline(ui);
+ui.add_space(4.0);
                 let mut protect = summary.protect_other_labels;
                 ui.add_enabled_ui(ready, |ui| {
-                    if ui
-                        .checkbox(&mut protect, "Protect other labels")
+                    if ui::checkbox(ui, &mut protect, "Protect other labels", self.forced_colors)
                         .on_hover_text(
                             "When checked, Paint, Bridge, and Erase only affect empty voxels and the active label. Hidden labels are never modified.",
                         )
@@ -4522,7 +4461,7 @@ impl VoxelInkApp {
                             "Paint, Bridge, and Erase can modify any visible label."
                         })
                         .small()
-                        .color(MUTED),
+                        .color(theme::MUTED),
                     )
                     .wrap(),
                 );
@@ -4541,9 +4480,7 @@ impl VoxelInkApp {
                 if ui
                     .add_enabled(
                         can_add,
-                        egui::Button::new("+ Add label")
-                            .corner_radius(if self.forced_colors { 0 } else { CONTROL_RADIUS })
-                            .min_size(egui::vec2(ui.available_width(), 28.0)),
+                        Button::new("+ Add label", ButtonPalette::secondary(self.forced_colors)).width(ui.available_width()),
                     )
                     .on_hover_text(tooltip)
                     .clicked()
@@ -4591,19 +4528,14 @@ impl VoxelInkApp {
                                 self.new_label_id
                             ))
                             .small()
-                            .color(if self.forced_colors {
-                                Color32::WHITE
-                            } else {
-                                YELLOW
-                            }),
+                            .color(self.color(theme::WARNING)),
                         );
                     }
                     ui.columns(2, |columns| {
                         if columns[0]
                             .add_enabled(
                                 !id_in_use,
-                                egui::Button::new("Add")
-                                    .min_size(egui::vec2(columns[0].available_width(), 28.0)),
+                                Button::new("Add", ButtonPalette::primary(self.forced_colors)).width(columns[0].available_width()),
                             )
                             .clicked()
                         {
@@ -4611,8 +4543,7 @@ impl VoxelInkApp {
                         }
                         if columns[1]
                             .add(
-                                egui::Button::new("Cancel")
-                                    .min_size(egui::vec2(columns[1].available_width(), 28.0)),
+                                Button::new("Cancel", ButtonPalette::secondary(self.forced_colors)).width(columns[1].available_width()),
                             )
                             .clicked()
                         {
@@ -4672,12 +4603,12 @@ fn label_select_button(
     width: f32,
     forced_colors: bool,
 ) -> egui::Response {
-    let palette = selection_button_palette(selected, swatch, forced_colors);
-    let radius = if forced_colors { 0 } else { CONTROL_RADIUS };
+    let palette = ButtonPalette::selection(selected, None, forced_colors);
+    let radius = if forced_colors { 0.0 } else { theme::RADIUS_SM };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
     let appearance = if response.is_pointer_button_down_on() {
         palette.active
-    } else if response.hovered() || response.has_focus() {
+    } else if response.hovered() {
         palette.hovered
     } else {
         palette.inactive
@@ -4690,6 +4621,7 @@ fn label_select_button(
         appearance.stroke,
         egui::StrokeKind::Inside,
     );
+    ui::focus_ring(ui, &response, appearance.text);
     let swatch_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 12.0, rect.center().y),
         egui::vec2(10.0, 10.0),
@@ -4717,13 +4649,13 @@ fn label_select_button(
     let text_color = if entry.visible || forced_colors {
         appearance.text
     } else {
-        MUTED
+        theme::MUTED
     };
     let label_text = format!("{}: {}", entry.id, entry.name);
     let mut job = egui::text::LayoutJob::single_section(
         label_text,
         egui::TextFormat {
-            font_id: egui::FontId::proportional(13.0),
+            font_id: egui::FontId::proportional(12.5),
             color: text_color,
             ..Default::default()
         },
@@ -4762,12 +4694,12 @@ fn visibility_eye_button(
     label_name: &str,
     forced_colors: bool,
 ) -> egui::Response {
-    let palette = selection_button_palette(false, TEAL, forced_colors);
-    let radius = if forced_colors { 0 } else { CONTROL_RADIUS };
+    let palette = ButtonPalette::ghost(forced_colors);
+    let radius = if forced_colors { 0.0 } else { theme::RADIUS_SM };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
     let appearance = if response.is_pointer_button_down_on() {
         palette.active
-    } else if response.hovered() || response.has_focus() {
+    } else if response.hovered() {
         palette.hovered
     } else {
         palette.inactive
@@ -4780,13 +4712,12 @@ fn visibility_eye_button(
         appearance.stroke,
         egui::StrokeKind::Inside,
     );
+    ui::focus_ring(ui, &response, appearance.text);
     let center = rect.center();
-    let icon_color = if visible {
-        if forced_colors { appearance.text } else { TEXT }
-    } else if forced_colors {
+    let icon_color = if visible || forced_colors {
         appearance.text
     } else {
-        MUTED
+        theme::MUTED
     };
     let stroke = egui::Stroke::new(1.35, icon_color);
     let left = egui::pos2(center.x - 7.0, center.y);
@@ -4896,33 +4827,36 @@ fn selection_button(
     ui: &mut egui::Ui,
     label: &str,
     selected: bool,
-    accent: Color32,
+    accent: Option<Color32>,
     forced_colors: bool,
 ) -> egui::Response {
+    let palette = ButtonPalette::selection(selected, accent, forced_colors);
     let width = ui.available_width();
-    let response = with_button_palette(
-        ui,
-        selection_button_palette(selected, accent, forced_colors),
-        |ui| {
-            ui.add(
-                egui::Button::new(label)
-                    .corner_radius(if forced_colors { 0 } else { CONTROL_RADIUS })
-                    .min_size(egui::vec2(width, 34.0)),
-            )
-        },
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
-    });
-    response
+    ui.add(Button::new(label, palette).selected(selected).width(width))
 }
 
-const fn tool_accent(tool: Tool) -> Color32 {
+/// Orbit or Fly in the 3D header; `name` is what screen readers announce.
+fn view_mode_button<'a>(
+    label: &'a str,
+    name: &'a str,
+    selected: bool,
+    forced_colors: bool,
+) -> Button<'a> {
+    Button::new(
+        label,
+        ButtonPalette::selection(selected, None, forced_colors),
+    )
+    .name(name)
+    .selected(selected)
+}
+
+/// Paint, Erase and Bridge share a colour with their previews.
+const fn tool_accent(tool: Tool) -> Option<Color32> {
     match tool {
-        Tool::Inspect => TEAL,
-        Tool::Paint => PAINT_GREEN,
-        Tool::Erase => ERASE_RED,
-        Tool::Bridge => BRIDGE_AMBER,
+        Tool::Inspect => None,
+        Tool::Paint => Some(PAINT_GREEN),
+        Tool::Erase => Some(ERASE_RED),
+        Tool::Bridge => Some(BRIDGE_AMBER),
     }
 }
 
@@ -4930,295 +4864,26 @@ fn compact_selection_button(
     ui: &mut egui::Ui,
     label: &str,
     selected: bool,
-    accent: Color32,
+    accent: Option<Color32>,
     forced_colors: bool,
 ) -> egui::Response {
-    let response = with_button_palette(
-        ui,
-        selection_button_palette(selected, accent, forced_colors),
-        |ui| {
-            ui.add(
-                egui::Button::new(egui::RichText::new(label).small())
-                    .corner_radius(if forced_colors { 0 } else { CONTROL_RADIUS })
-                    .min_size(egui::vec2(if label == "mm" { 42.0 } else { 58.0 }, 26.0)),
-            )
-        },
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
-    });
-    response
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ButtonAppearance {
-    fill: Color32,
-    stroke: egui::Stroke,
-    text: Color32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ButtonPalette {
-    inactive: ButtonAppearance,
-    hovered: ButtonAppearance,
-    active: ButtonAppearance,
-}
-
-fn with_button_palette<R>(
-    ui: &mut egui::Ui,
-    palette: ButtonPalette,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    ui.scope(|ui| {
-        let visuals = ui.visuals_mut();
-        visuals.override_text_color = None;
-        apply_button_appearance(&mut visuals.widgets.inactive, palette.inactive);
-        apply_button_appearance(&mut visuals.widgets.hovered, palette.hovered);
-        apply_button_appearance(&mut visuals.widgets.active, palette.active);
-        add(ui)
-    })
-    .inner
-}
-
-fn apply_button_appearance(visuals: &mut egui::style::WidgetVisuals, appearance: ButtonAppearance) {
-    visuals.weak_bg_fill = appearance.fill;
-    visuals.bg_fill = appearance.fill;
-    visuals.bg_stroke = appearance.stroke;
-    visuals.fg_stroke = egui::Stroke::new(1.0, appearance.text);
-    visuals.expansion = 0.0;
-}
-
-fn selection_button_palette(selected: bool, accent: Color32, forced_colors: bool) -> ButtonPalette {
-    if forced_colors {
-        let inactive = if selected {
-            ButtonAppearance {
-                fill: Color32::WHITE,
-                stroke: egui::Stroke::new(1.0, Color32::WHITE),
-                text: Color32::BLACK,
-            }
-        } else {
-            ButtonAppearance {
-                fill: Color32::BLACK,
-                stroke: egui::Stroke::new(1.0, Color32::WHITE),
-                text: Color32::WHITE,
-            }
-        };
-        let inverted = ButtonAppearance {
-            fill: if selected {
-                Color32::BLACK
-            } else {
-                Color32::WHITE
-            },
-            stroke: egui::Stroke::new(1.0, Color32::WHITE),
-            text: if selected {
-                Color32::WHITE
-            } else {
-                Color32::BLACK
-            },
-        };
-        return ButtonPalette {
-            inactive,
-            hovered: inverted,
-            active: inverted,
-        };
-    }
-
-    let stroke_width = if selected { 1.5 } else { 1.0 };
-    let inactive = ButtonAppearance {
-        fill: if selected {
-            translucent(accent, 52)
-        } else {
-            RAISED
-        },
-        stroke: egui::Stroke::new(stroke_width, if selected { accent } else { LINE }),
-        text: if selected { TEXT } else { MUTED },
-    };
-    let hovered = ButtonAppearance {
-        fill: translucent(accent, if selected { 82 } else { 34 }),
-        stroke: egui::Stroke::new(stroke_width, accent),
-        text: TEXT,
-    };
-    let active = ButtonAppearance {
-        fill: translucent(accent, if selected { 112 } else { 72 }),
-        stroke: egui::Stroke::new(stroke_width, accent),
-        text: TEXT,
-    };
-    ButtonPalette {
-        inactive,
-        hovered,
-        active,
-    }
-}
-
-fn view_mode_button_palette(selected: bool, forced_colors: bool) -> ButtonPalette {
-    if !selected {
-        return selection_button_palette(false, TEAL, forced_colors);
-    }
-    if forced_colors {
-        return selection_button_palette(true, TEAL, true);
-    }
-    accent_action_button_palette(false)
-}
-
-fn accent_action_button_palette(forced_colors: bool) -> ButtonPalette {
-    if forced_colors {
-        return selection_button_palette(true, TEAL, true);
-    }
-    ButtonPalette {
-        inactive: ButtonAppearance {
-            fill: TEAL,
-            stroke: egui::Stroke::new(1.0, TEAL),
-            text: BACKGROUND,
-        },
-        hovered: ButtonAppearance {
-            fill: TEAL_HOVERED,
-            stroke: egui::Stroke::new(1.0, TEAL),
-            text: BACKGROUND,
-        },
-        active: ButtonAppearance {
-            fill: TEAL_ACTIVE,
-            stroke: egui::Stroke::new(1.0, TEAL),
-            text: BACKGROUND,
-        },
-    }
-}
-
-fn translucent(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+    let palette = ButtonPalette::selection(selected, accent, forced_colors);
+    ui.add(Button::new(label, palette).selected(selected).compact())
 }
 
 fn status_chip(ui: &mut egui::Ui, label: &str, value: String, forced_colors: bool) {
-    egui::Frame::new()
-        .fill(if forced_colors {
-            Color32::BLACK
-        } else {
-            BACKGROUND
-        })
-        .stroke(egui::Stroke::new(
-            1.0,
-            if forced_colors { Color32::WHITE } else { LINE },
-        ))
-        .corner_radius(if forced_colors { 0 } else { CONTROL_RADIUS })
-        .inner_margin(egui::Margin::symmetric(7, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(label).small().color(if forced_colors {
-                    Color32::WHITE
-                } else {
-                    MUTED
-                }));
-                ui.label(egui::RichText::new(value).small().strong());
-            });
-        });
-}
-
-const fn cavity_fill_action_text_color(ready: bool, forced_colors: bool) -> Option<Color32> {
-    if ready && !forced_colors {
-        Some(BACKGROUND)
+    let (label_color, value_color) = if forced_colors {
+        (Color32::WHITE, Color32::WHITE)
     } else {
-        None
-    }
-}
-
-fn configure_style(ctx: &egui::Context, forced_colors: bool, reduced_motion: bool) {
-    ctx.set_theme(egui::Theme::Dark);
-    let mut visuals = egui::Visuals::dark();
-    let control_radius = if forced_colors {
-        egui::CornerRadius::ZERO
-    } else {
-        egui::CornerRadius::same(CONTROL_RADIUS)
+        (theme::MUTED, theme::TEXT_SECONDARY)
     };
-    visuals.window_corner_radius = if forced_colors {
-        egui::CornerRadius::ZERO
-    } else {
-        egui::CornerRadius::same(8)
-    };
-    visuals.menu_corner_radius = if forced_colors {
-        egui::CornerRadius::ZERO
-    } else {
-        egui::CornerRadius::same(CARD_RADIUS)
-    };
-    visuals.widgets.noninteractive.corner_radius = control_radius;
-    visuals.widgets.inactive.corner_radius = control_radius;
-    visuals.widgets.hovered.corner_radius = control_radius;
-    visuals.widgets.active.corner_radius = control_radius;
-    visuals.widgets.open.corner_radius = control_radius;
-    visuals.panel_fill = if forced_colors {
-        Color32::BLACK
-    } else {
-        BACKGROUND
-    };
-    visuals.window_fill = if forced_colors {
-        Color32::BLACK
-    } else {
-        SURFACE
-    };
-    visuals.extreme_bg_color = if forced_colors {
-        Color32::BLACK
-    } else {
-        RAISED
-    };
-    visuals.override_text_color = Some(if forced_colors { Color32::WHITE } else { TEXT });
-    visuals.selection.bg_fill = if forced_colors { Color32::WHITE } else { TEAL };
-    visuals.selection.stroke = egui::Stroke::new(
-        2.0,
-        if forced_colors {
-            Color32::BLACK
-        } else {
-            BACKGROUND
-        },
+    ui.label(egui::RichText::new(label).size(11.5).color(label_color));
+    ui.label(
+        egui::RichText::new(value)
+            .font(egui::FontId::monospace(11.0))
+            .color(value_color),
     );
-    visuals.widgets.inactive.bg_fill = if forced_colors {
-        Color32::BLACK
-    } else {
-        RAISED
-    };
-    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, LINE);
-    visuals.widgets.hovered.bg_fill = if forced_colors {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(36)
-    };
-    visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.hovered.fg_stroke =
-        egui::Stroke::new(1.5, if forced_colors { Color32::BLACK } else { TEXT });
-    visuals.widgets.hovered.bg_stroke =
-        egui::Stroke::new(1.0, if forced_colors { Color32::WHITE } else { LINE });
-    visuals.widgets.active.bg_fill = if forced_colors { Color32::WHITE } else { TEAL };
-    visuals.widgets.active.weak_bg_fill = visuals.widgets.active.bg_fill;
-    visuals.widgets.noninteractive.expansion = 0.0;
-    visuals.widgets.inactive.expansion = 0.0;
-    visuals.widgets.hovered.expansion = 0.0;
-    visuals.widgets.active.expansion = 0.0;
-    visuals.widgets.open.expansion = 0.0;
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, MUTED);
-    ctx.set_visuals(visuals);
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-        style.spacing.button_padding = egui::vec2(10.0, 6.0);
-        style.spacing.interact_size.y = CONTROL_MIN_HEIGHT;
-        if reduced_motion {
-            style.animation_time = 0.0;
-        }
-    });
-}
-
-fn repair_scroll_bar_style(base: &egui::Style, forced_colors: bool) -> egui::Style {
-    let mut style = base.clone();
-    style.spacing.scroll = egui::style::ScrollStyle::solid();
-    style.visuals.widgets.inactive.bg_fill = if forced_colors {
-        Color32::WHITE
-    } else {
-        SCROLL_HANDLE_IDLE
-    };
-    style.visuals.widgets.hovered.bg_fill = if forced_colors {
-        Color32::WHITE
-    } else {
-        SCROLL_HANDLE_HOVERED
-    };
-    style
+    ui.add_space(4.0);
 }
 
 fn cavities_filled_notice(summary: Option<&DocumentSummary>, added_voxels: u64) -> String {
@@ -5759,7 +5424,11 @@ fn paint_interaction_hint(
     text: &str,
     forced_colors: bool,
 ) {
-    let text_color = if forced_colors { Color32::WHITE } else { MUTED };
+    let text_color = if forced_colors {
+        Color32::WHITE
+    } else {
+        theme::MUTED
+    };
     let galley = painter.layout_no_wrap(
         text.to_owned(),
         egui::FontId::proportional(12.0),
@@ -5772,17 +5441,24 @@ fn paint_interaction_hint(
     );
     painter.rect_filled(
         rect,
-        if forced_colors { 0 } else { CONTROL_RADIUS },
+        if forced_colors { 0.0 } else { theme::RADIUS_SM },
         if forced_colors {
             Color32::BLACK
         } else {
-            Color32::from_rgba_unmultiplied(SURFACE.r(), SURFACE.g(), SURFACE.b(), 232)
+            theme::OVERLAY_BG
         },
     );
     painter.rect_stroke(
         rect,
-        if forced_colors { 0 } else { CONTROL_RADIUS },
-        egui::Stroke::new(1.0, if forced_colors { Color32::WHITE } else { LINE }),
+        if forced_colors { 0.0 } else { theme::RADIUS_SM },
+        egui::Stroke::new(
+            1.0,
+            if forced_colors {
+                Color32::WHITE
+            } else {
+                theme::OVERLAY_BORDER
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, text_color);
@@ -5907,11 +5583,14 @@ mod tests {
     #[test]
     fn every_button_palette_changes_fill_without_changing_border_width() {
         let palettes = [
-            selection_button_palette(false, ERASE_RED, false),
-            selection_button_palette(true, ERASE_RED, false),
-            view_mode_button_palette(false, false),
-            view_mode_button_palette(true, false),
-            accent_action_button_palette(false),
+            ButtonPalette::selection(false, Some(ERASE_RED), false),
+            ButtonPalette::selection(true, Some(ERASE_RED), false),
+            ButtonPalette::secondary(false),
+            ButtonPalette::primary(false),
+            ButtonPalette::danger(false),
+            ButtonPalette::ghost(false),
+            ButtonPalette::secondary(true),
+            ButtonPalette::primary(true),
         ];
 
         for palette in palettes {
@@ -5923,27 +5602,29 @@ mod tests {
 
     #[test]
     fn repair_scroll_bar_has_distinct_idle_hover_and_active_states() {
-        let mut base = egui::Style::default();
-        base.visuals.extreme_bg_color = RAISED;
-        base.visuals.widgets.inactive.bg_fill = RAISED;
-        base.visuals.widgets.hovered.bg_fill = Color32::from_gray(36);
-        base.visuals.widgets.active.bg_fill = TEAL;
+        let context = egui::Context::default();
+        theme::apply(&context, false);
+        let base = context.style_of(egui::Theme::Dark);
 
-        let styled = repair_scroll_bar_style(&base, false);
+        let styled = theme::scroll_bar_style(&base, false);
 
         assert!(!styled.spacing.scroll.floating);
-        assert_eq!(styled.visuals.extreme_bg_color, RAISED);
-        assert_eq!(styled.visuals.widgets.inactive.bg_fill, SCROLL_HANDLE_IDLE);
-        assert_eq!(
-            styled.visuals.widgets.hovered.bg_fill,
-            SCROLL_HANDLE_HOVERED
-        );
-        assert_eq!(styled.visuals.widgets.active.bg_fill, TEAL);
-        assert_ne!(styled.visuals.widgets.inactive.bg_fill, RAISED);
-        assert_ne!(styled.visuals.widgets.hovered.bg_fill, SCROLL_HANDLE_IDLE);
-        assert_eq!(base.visuals.widgets.inactive.bg_fill, RAISED);
+        let rail = styled.visuals.extreme_bg_color;
+        let widgets = &styled.visuals.widgets;
+        let thumbs = [
+            widgets.inactive.bg_fill,
+            widgets.hovered.bg_fill,
+            widgets.active.bg_fill,
+        ];
+        for thumb in thumbs {
+            assert_ne!(thumb, rail);
+            assert_ne!(thumb, base.visuals.widgets.inactive.bg_fill);
+        }
+        assert_ne!(thumbs[0], thumbs[1]);
+        assert_ne!(thumbs[1], thumbs[2]);
+        assert_eq!(base.visuals.widgets.inactive.bg_fill, theme::CONTROL);
 
-        let forced = repair_scroll_bar_style(&base, true);
+        let forced = theme::scroll_bar_style(&base, true);
         assert_eq!(forced.visuals.widgets.inactive.bg_fill, Color32::WHITE);
         assert_eq!(forced.visuals.widgets.hovered.bg_fill, Color32::WHITE);
     }
@@ -6437,17 +6118,6 @@ mod tests {
             suggested_save_name(&summary, DialogPurpose::SaveCopy),
             "face-copy.nii.gz"
         );
-    }
-
-    #[test]
-    fn enabled_cavity_fill_action_uses_black_text_only_on_the_teal_fill() {
-        assert_eq!(
-            cavity_fill_action_text_color(true, false),
-            Some(Color32::BLACK)
-        );
-        assert_eq!(cavity_fill_action_text_color(false, false), None);
-        assert_eq!(cavity_fill_action_text_color(true, true), None);
-        assert_eq!(cavity_fill_action_text_color(false, true), None);
     }
 
     #[test]

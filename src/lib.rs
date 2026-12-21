@@ -10,6 +10,8 @@ pub mod io;
 pub mod labels;
 pub mod mesh;
 pub mod renderer;
+mod theme;
+mod ui;
 pub mod volume;
 
 pub use app::VoxelInkApp;

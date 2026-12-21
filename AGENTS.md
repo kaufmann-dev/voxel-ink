@@ -7,6 +7,7 @@ VoxelInk targets Windows (x64), macOS (Apple Silicon and Intel, macOS 11+), and 
 ## Code map
 
 - `src/app.rs`: egui application state, panes, shortcuts, async native file dialogs (`rfd::AsyncFileDialog` created on the UI thread), Orbit/Fly interaction, and edit previews.
+- `src/theme.rs` and `src/ui.rs`: design tokens, fonts, egui style, button palettes, and the shared widgets, icons, and dialogs. They follow the design of the sibling app `trislice` and carry the forced-colors mode.
 - `src/renderer.rs`: WGPU resources, shaders, camera state, volume rendering, and affine-aware scene rays.
 - `src/engine.rs`: background commands/events, strokes, history coordination, and incremental remeshing.
 - `src/volume.rs`: document geometry, slices, voxel storage, undo/redo, and cavity filling.
@@ -39,7 +40,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-UI tests live in `tests/ui_kittest.rs`. Renderer validation includes a headless Vulkan path; Linux CI runs it with Mesa Lavapipe and `VOXEL_INK_REQUIRE_SOFTWARE_VULKAN=1`. Repeatable CPU microbenchmarks live in `benches/hot_paths.rs` and run with `cargo bench --locked --bench hot_paths -- --noplot`. Performance acceptance tests are opt-in through `VOXEL_INK_RUN_ACCEPTANCE=1`, with optional local datasets selected by `VOXEL_INK_CRANIOFACIAL_NIFTI` and `VOXEL_INK_MULTILABEL_NIFTI`.
+UI tests live in `tests/ui_kittest.rs`. `VOXEL_INK_PICTURES=<folder>` makes them save pictures of the main screens. Renderer validation includes a headless Vulkan path; Linux CI runs it with Mesa Lavapipe and `VOXEL_INK_REQUIRE_SOFTWARE_VULKAN=1`. Repeatable CPU microbenchmarks live in `benches/hot_paths.rs` and run with `cargo bench --locked --bench hot_paths -- --noplot`. Performance acceptance tests are opt-in through `VOXEL_INK_RUN_ACCEPTANCE=1`, with optional local datasets selected by `VOXEL_INK_CRANIOFACIAL_NIFTI` and `VOXEL_INK_MULTILABEL_NIFTI`.
 
 Validate changed Linux desktop/MIME metadata with `desktop-file-validate packaging/voxel-ink.desktop` and `xmllint --noout packaging/voxel-ink-mime.xml`.
 

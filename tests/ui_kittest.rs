@@ -1,3 +1,5 @@
+//! Headless UI tests. `VOXEL_INK_PICTURES=<folder>` saves pictures of the main screens.
+
 mod common;
 
 use std::{
@@ -2155,6 +2157,7 @@ fn multilabel_nifti_exposes_labels_visibility_protection_and_add_label_in_ui() {
 
     let mut harness = app_harness_with_size(Some(path), [900.0, 620.0]);
     wait_for_label(&mut harness, "2 occupied");
+    picture(&mut harness, "labels");
     assert!(
         harness
             .query_by_label("non-binary source normalized; save required")
@@ -2356,6 +2359,17 @@ fn forced_colors_and_reduced_motion_are_applied() {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+/// Saves what the app looks like, if pictures were asked for.
+fn picture(harness: &mut Harness<'_, VoxelInkApp>, name: &str) {
+    if let Some(folder) = std::env::var_os("VOXEL_INK_PICTURES") {
+        harness
+            .render()
+            .unwrap()
+            .save(PathBuf::from(folder).join(format!("{name}.png")))
+            .unwrap();
+    }
 }
 
 fn app_harness(initial_path: Option<PathBuf>) -> Harness<'static, VoxelInkApp> {
@@ -2795,8 +2809,8 @@ fn assert_selected_view_button_text(
             .job
             .sections
             .iter()
-            .all(|section| section.format.color == egui::Color32::BLACK),
-        "selected {visible_text} text was not explicitly black: {:?}",
+            .all(|section| section.format.color == egui::Color32::from_rgb(236, 238, 242)),
+        "selected {visible_text} text does not use the text colour: {:?}",
         text.galley.job.sections
     );
 }
@@ -2937,4 +2951,56 @@ fn write_nifti_multilabel_u8(
     bytes[360..voxel_offset].copy_from_slice(&payload);
     bytes[voxel_offset..].copy_from_slice(voxels);
     fs::write(path, bytes).expect("multilabel NIfTI fixture should be written");
+}
+
+#[test]
+fn start_card_gives_way_to_the_panes_and_dialogs_dismiss_with_escape() {
+    let mut harness = app_harness_with_size(None, [1_280.0, 800.0]);
+    harness.step();
+    picture(&mut harness, "empty");
+    assert!(
+        !harness
+            .get_by_label("Open volume…")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(harness.query_by_label("Full screen 3D").is_none());
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("screens.binvox");
+    // A hollow cube, so painting at the central cursor changes something.
+    let mut voxels = [0; 12 * 12 * 12];
+    for (index, voxel) in voxels.iter_mut().enumerate() {
+        let (x, y, z) = (index % 12, index / 12 % 12, index / 144);
+        let inside = |range: std::ops::Range<usize>| [x, y, z].iter().all(|at| range.contains(at));
+        *voxel = u8::from(inside(2..10) && !inside(4..8));
+    }
+    write_binvox(&path, [12, 12, 12], &voxels);
+    let mut harness = app_harness_with_size(Some(path), [1_280.0, 800.0]);
+    wait_for_label(&mut harness, "12 × 12 × 12");
+    wait_for_enabled(&mut harness, "Save");
+    assert!(harness.query_by_label("Open volume…").is_none());
+    picture(&mut harness, "loaded");
+
+    harness.key_press(egui::Key::B);
+    harness.step();
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    wait_for_label(&mut harness, "modified");
+    wait_for_enabled(&mut harness, "Save");
+    harness.set_size(egui::vec2(900.0, 620.0));
+    for _ in 0..3 {
+        harness.step();
+    }
+    picture(&mut harness, "minimum");
+
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
+    harness.step();
+    harness.step();
+    picture(&mut harness, "dialog");
+    harness.get_by_label("Close dialog");
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    wait_for_label_absence(&mut harness, "Save changes?");
+    harness.get_by_label("Full screen 3D");
 }
