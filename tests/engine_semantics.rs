@@ -1139,3 +1139,90 @@ fn multilabel_nifti_supports_visibility_protection_add_label_and_save_roundtrip(
             .any(|label| label.id == 4 && label.name.as_deref() == Some("implant"))
     );
 }
+
+#[test]
+fn visibility_toggle_skips_remeshing_isolated_single_label_chunks() {
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("separated-labels.nii");
+    // Two labels in completely separate chunks: label 1 in chunk (0,0,0), label 3 in chunk (2,0,0).
+    let dimensions = [96, 2, 2];
+    let mut voxels = vec![0_u8; 96 * 2 * 2];
+    voxels[1] = 1;
+    voxels[80] = 3;
+    write_multilabel_nifti(&source, dimensions, &voxels, None);
+
+    let engine = EngineHandle::spawn(egui::Context::default());
+    engine.start_load(source).unwrap();
+    let replaced = wait_for_event(&engine, |event| {
+        matches!(event, EngineEvent::DocumentReplaced { .. })
+    });
+    let EngineEvent::DocumentReplaced { epoch, .. } = replaced else {
+        unreachable!()
+    };
+
+    // Wait for both non-empty chunks to be meshed initially.
+    let mut meshed = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while meshed.len() < 2 {
+        if let Some(EngineEvent::MeshChunk { tag, quads, .. }) = engine.try_event()
+            && tag.document_epoch == epoch
+            && !quads.is_empty()
+        {
+            meshed.insert(tag.chunk);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial chunks"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(meshed.contains(&ChunkCoord::new(0, 0, 0)));
+    assert!(meshed.contains(&ChunkCoord::new(2, 0, 0)));
+
+    // Solo label 1: chunk (2,0,0) is hidden on the GPU without remeshing, and chunk (0,0,0)
+    // already has its exact geometry built.
+    engine
+        .send(EngineCommand::SetVisibleLabels(
+            voxel_ink::LabelMask::single(1),
+        ))
+        .unwrap();
+    let invalidated = wait_for_event(&engine, |event| {
+        matches!(
+            event,
+            EngineEvent::MeshInvalidated {
+                epoch: event_epoch,
+                ..
+            } if *event_epoch == epoch
+        )
+    });
+    let EngineEvent::MeshInvalidated { chunks, .. } = invalidated else {
+        unreachable!()
+    };
+    assert!(
+        chunks.is_empty(),
+        "isolated single-label chunks must not require remeshing on Solo, got {chunks:?}"
+    );
+
+    // Show all again: chunk (2,0,0) is still resident on the GPU with its exact geometry!
+    engine
+        .send(EngineCommand::SetVisibleLabels(
+            voxel_ink::LabelMask::ALL_NONZERO,
+        ))
+        .unwrap();
+    let restored = wait_for_event(&engine, |event| {
+        matches!(
+            event,
+            EngineEvent::MeshInvalidated {
+                epoch: event_epoch,
+                ..
+            } if *event_epoch == epoch
+        )
+    });
+    let EngineEvent::MeshInvalidated { chunks, .. } = restored else {
+        unreachable!()
+    };
+    assert!(
+        chunks.is_empty(),
+        "restoring single-label chunks must require zero remeshing, got {chunks:?}"
+    );
+}

@@ -58,8 +58,65 @@ impl LabelMask {
     }
 
     #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self([
+            (self.0[0] & other.0[0]) & !1_u64,
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self([
+            (self.0[0] | other.0[0]) & !1_u64,
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        !self.intersection(other).is_empty()
+    }
+
+    #[must_use]
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        ((self.0[0] & !other.0[0]) & !1_u64) == 0
+            && (self.0[1] & !other.0[1]) == 0
+            && (self.0[2] & !other.0[2]) == 0
+            && (self.0[3] & !other.0[3]) == 0
+    }
+
+    #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+    }
+
+    /// Maps each voxel value `0..=255` to itself when visible, or `0` when hidden.
+    #[must_use]
+    pub fn to_visible_lut(self) -> [u8; 256] {
+        let mut lut = [0_u8; 256];
+        for id in 1..=u8::MAX {
+            if self.contains(id) {
+                lut[usize::from(id)] = id;
+            }
+        }
+        lut
+    }
+
+    /// Maps each voxel value `0..=255` to `1` when visible, or `0` when empty/hidden.
+    #[must_use]
+    pub fn to_bool_lut(self) -> [u8; 256] {
+        let mut lut = [0_u8; 256];
+        for id in 1..=u8::MAX {
+            if self.contains(id) {
+                lut[usize::from(id)] = 1;
+            }
+        }
+        lut
     }
 }
 
@@ -340,17 +397,28 @@ impl LabelTable {
 }
 
 /// Builds a 256-entry linear RGBA palette for the 3D GPU shader.
+///
+/// The alpha channel encodes per-label visibility (`1.0` visible, `0.0` hidden)
+/// so the 3D vertex shader can immediately cull hidden labels on the next frame.
 #[must_use]
 pub fn gpu_palette_from_summary(labels: &[LabelEntry], is_multilabel: bool) -> [[f32; 4]; 256] {
     let mut palette = [BINARY_MATERIAL_LINEAR; 256];
+    palette[0][3] = 0.0;
     if !is_multilabel {
+        for entry in labels {
+            palette[usize::from(entry.id)][3] = if entry.visible { 1.0 } else { 0.0 };
+        }
         return palette;
     }
     for id in 1..=u8::MAX {
         palette[usize::from(id)] = srgb_to_linear_rgba(default_label_color(id));
     }
     for entry in labels {
-        palette[usize::from(entry.id)] = srgb_to_linear_rgba(entry.color);
+        let mut rgba = srgb_to_linear_rgba(entry.color);
+        if !entry.visible {
+            rgba[3] = 0.0;
+        }
+        palette[usize::from(entry.id)] = rgba;
     }
     palette
 }

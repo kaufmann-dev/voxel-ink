@@ -710,6 +710,7 @@ impl VoxelInkApp {
                             &summary.labels,
                             summary.is_multilabel,
                         ));
+                        self.scene.set_visible_labels(summary.visible_mask());
                     }
                     self.stroke = None;
                     self.bridge_commit = None;
@@ -775,6 +776,7 @@ impl VoxelInkApp {
                             &summary.labels,
                             summary.is_multilabel,
                         ));
+                        self.scene.set_visible_labels(summary.visible_mask());
                         for axis in [SliceAxis::Axial, SliceAxis::Coronal, SliceAxis::Sagittal] {
                             if self.slices.contains_key(&axis) {
                                 slice_texture_uploads.full(axis);

@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -16,6 +19,7 @@ use crate::{
         LabelDescriptor, LabelEntry, LabelMask, LabelTable, encode_caret_label_table,
         parse_caret_label_table,
     },
+    mesh::ChunkLabelIndex,
 };
 
 pub const HISTORY_TRANSACTIONS: usize = 256;
@@ -56,17 +60,52 @@ impl SharedOccupancy {
         visible_labels: LabelMask,
     ) -> Result<(Self, [u64; 256], u64)> {
         let mut mask = VoxelBitSet::zeroed(occupancy.len())?;
-        let mut label_counts = [0_u64; 256];
-        for (word_index, chunk) in occupancy.chunks(64).enumerate() {
-            let mut word = 0_u64;
-            for (bit, &value) in chunk.iter().enumerate() {
-                label_counts[usize::from(value)] += 1;
-                if visible_labels.contains(value) {
-                    word |= 1_u64 << bit;
+        let lut = visible_labels.to_bool_lut();
+        const WORDS_PER_BLOCK: usize = 1024;
+        let label_counts = mask
+            .words
+            .par_chunks_mut(WORDS_PER_BLOCK)
+            .enumerate()
+            .map(|(block_index, words_block)| {
+                let mut counts = [0_u64; 256];
+                let base_word = block_index * WORDS_PER_BLOCK;
+                for (offset, word) in words_block.iter_mut().enumerate() {
+                    let start = (base_word + offset) * 64;
+                    let end = (start + 64).min(occupancy.len());
+                    let chunk = &occupancy[start..end];
+                    let mut bits = 0_u64;
+                    let mut group_offset = 0_usize;
+                    let mut groups = chunk.chunks_exact(8);
+                    for group in &mut groups {
+                        if u64::from_ne_bytes(group.try_into().expect("8-byte slice")) == 0 {
+                            counts[0] += 8;
+                        } else {
+                            let mut byte_bits = 0_u64;
+                            for (bit, &value) in group.iter().enumerate() {
+                                counts[usize::from(value)] += 1;
+                                byte_bits |= u64::from(lut[usize::from(value)]) << bit;
+                            }
+                            bits |= byte_bits << group_offset;
+                        }
+                        group_offset += 8;
+                    }
+                    for (bit, &value) in groups.remainder().iter().enumerate() {
+                        counts[usize::from(value)] += 1;
+                        bits |= u64::from(lut[usize::from(value)]) << (group_offset + bit);
+                    }
+                    *word = bits;
                 }
-            }
-            mask.words[word_index] = word;
-        }
+                counts
+            })
+            .reduce(
+                || [0_u64; 256],
+                |mut acc, part| {
+                    for (total, count) in acc.iter_mut().zip(part) {
+                        *total += count;
+                    }
+                    acc
+                },
+            );
         let occupied_count = occupancy.len() as u64 - label_counts[0];
         Ok((
             Self {
@@ -80,20 +119,62 @@ impl SharedOccupancy {
 
     fn rebuild_visible(&self, occupancy: &[u8], visible_labels: LabelMask) {
         let mut mask = self.write();
+        let lut = visible_labels.to_bool_lut();
+        const WORDS_PER_BLOCK: usize = 1024;
         mask.words
-            .par_iter_mut()
+            .par_chunks_mut(WORDS_PER_BLOCK)
             .enumerate()
-            .for_each(|(word_index, word)| {
-                let start = word_index * 64;
-                let end = (start + 64).min(occupancy.len());
-                let mut bits = 0_u64;
-                for (bit, &value) in occupancy[start..end].iter().enumerate() {
-                    if visible_labels.contains(value) {
-                        bits |= 1_u64 << bit;
-                    }
+            .for_each(|(block_index, words_block)| {
+                let base_word = block_index * WORDS_PER_BLOCK;
+                for (offset, word) in words_block.iter_mut().enumerate() {
+                    let start = (base_word + offset) * 64;
+                    let end = (start + 64).min(occupancy.len());
+                    *word = pack_visible_word(&occupancy[start..end], &lut);
                 }
-                *word = bits;
             });
+    }
+
+    fn rebuild_visible_indexed(
+        &self,
+        dimensions: [u32; 3],
+        occupancy: &[u8],
+        visible_labels: LabelMask,
+        changed_labels: LabelMask,
+        chunk_index: &ChunkLabelIndex,
+    ) {
+        if chunk_index.is_empty() {
+            self.rebuild_visible(occupancy, visible_labels);
+            return;
+        }
+        let mut mask = self.write();
+        let lut = visible_labels.to_bool_lut();
+        const WORDS_PER_BLOCK: usize = 1024;
+        mask.words
+            .par_chunks_mut(WORDS_PER_BLOCK)
+            .enumerate()
+            .for_each(|(block_index, words_block)| {
+                let base_word = block_index * WORDS_PER_BLOCK;
+                let block_start = base_word * 64;
+                let block_end = (block_start + words_block.len() * 64).min(occupancy.len());
+                if !chunk_index.voxel_range_intersects_core(
+                    dimensions,
+                    block_start,
+                    block_end,
+                    changed_labels,
+                ) {
+                    return;
+                }
+                for (offset, word) in words_block.iter_mut().enumerate() {
+                    let start = (base_word + offset) * 64;
+                    let end = (start + 64).min(occupancy.len());
+                    *word = pack_visible_word(&occupancy[start..end], &lut);
+                }
+            });
+    }
+
+    pub(crate) fn snapshot_bitset(&self) -> Result<VoxelBitSet> {
+        let mask = self.mask.read().expect("shared occupancy mask poisoned");
+        mask.try_clone()
     }
 
     #[must_use]
@@ -577,6 +658,26 @@ impl VolumeDocument {
         self.visible_labels = visible;
         self.shared_occupancy
             .rebuild_visible(&self.occupancy, self.visible_labels);
+        changed
+    }
+
+    pub(crate) fn set_visible_labels_indexed(
+        &mut self,
+        visible: LabelMask,
+        chunk_index: &ChunkLabelIndex,
+    ) -> LabelMask {
+        let changed = self.visible_labels.symmetric_difference(visible);
+        if changed.is_empty() {
+            return changed;
+        }
+        self.visible_labels = visible;
+        self.shared_occupancy.rebuild_visible_indexed(
+            self.geometry.dimensions,
+            &self.occupancy,
+            self.visible_labels,
+            changed,
+            chunk_index,
+        );
         changed
     }
 
@@ -1153,6 +1254,26 @@ impl VolumeDocument {
     }
 }
 
+fn pack_visible_word(chunk: &[u8], lut: &[u8; 256]) -> u64 {
+    let mut bits = 0_u64;
+    let mut group_offset = 0_usize;
+    let mut groups = chunk.chunks_exact(8);
+    for group in &mut groups {
+        if u64::from_ne_bytes(group.try_into().expect("8-byte slice")) != 0 {
+            let mut byte_bits = 0_u64;
+            for (bit, &value) in group.iter().enumerate() {
+                byte_bits |= u64::from(lut[usize::from(value)]) << bit;
+            }
+            bits |= byte_bits << group_offset;
+        }
+        group_offset += 8;
+    }
+    for (bit, &value) in groups.remainder().iter().enumerate() {
+        bits |= u64::from(lut[usize::from(value)]) << (group_offset + bit);
+    }
+    bits
+}
+
 pub(crate) fn compute_leak_distance(
     occupancy: &[u8],
     dimensions: [u32; 3],
@@ -1160,12 +1281,28 @@ pub(crate) fn compute_leak_distance(
     visible_labels: LabelMask,
     cancel: &CancellationToken,
 ) -> Result<LeakDistanceField> {
+    let solid = VoxelBitSet::from_occupancy_visible(occupancy, visible_labels)?;
+    compute_leak_distance_from_bitset(&solid, dimensions, spacing, cancel)
+}
+
+pub(crate) fn compute_leak_distance_from_bitset(
+    solid: &VoxelBitSet,
+    dimensions: [u32; 3],
+    spacing: &[f64; 3],
+    cancel: &CancellationToken,
+) -> Result<LeakDistanceField> {
     let dimensions = dimensions.map(|axis| axis as usize);
-    propagate_leak_distance(occupancy, dimensions, spacing, visible_labels, cancel)
+    propagate_leak_distance_bitset(
+        solid,
+        dimensions,
+        spacing,
+        LEAK_DISTANCE_QUEUE_BYTES / size_of::<u32>(),
+        cancel,
+    )
 }
 
 #[derive(Debug)]
-struct VoxelBitSet {
+pub(crate) struct VoxelBitSet {
     len: usize,
     words: Vec<u64>,
 }
@@ -1184,6 +1321,35 @@ impl VoxelBitSet {
         Ok(Self { len, words })
     }
 
+    fn from_occupancy_visible(occupancy: &[u8], visible_labels: LabelMask) -> Result<Self> {
+        let mut bitset = Self::zeroed(occupancy.len())?;
+        let lut = visible_labels.to_bool_lut();
+        for (word_index, word) in bitset.words.iter_mut().enumerate() {
+            let start = word_index * 64;
+            let end = (start + 64).min(occupancy.len());
+            *word = pack_visible_word(&occupancy[start..end], &lut);
+        }
+        Ok(bitset)
+    }
+
+    fn try_clone(&self) -> Result<Self> {
+        let bytes = self
+            .words
+            .len()
+            .checked_mul(size_of::<u64>())
+            .ok_or(AppError::Allocation { bytes: usize::MAX })?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(self.words.len())
+            .map_err(|_| AppError::Allocation { bytes })?;
+        words.extend_from_slice(&self.words);
+        Ok(Self {
+            len: self.len,
+            words,
+        })
+    }
+
+    #[inline]
     fn contains(&self, index: usize) -> bool {
         debug_assert!(index < self.len);
         let word = index / u64::BITS as usize;
@@ -1357,6 +1523,7 @@ fn classify_exterior_empty(
     Ok(exterior)
 }
 
+#[cfg(test)]
 fn propagate_leak_distance(
     occupancy: &[u8],
     dimensions: [usize; 3],
@@ -1364,21 +1531,33 @@ fn propagate_leak_distance(
     visible_labels: LabelMask,
     cancel: &CancellationToken,
 ) -> Result<LeakDistanceField> {
-    propagate_leak_distance_with_queue_limit(
-        occupancy,
+    let solid = VoxelBitSet::from_occupancy_visible(occupancy, visible_labels)?;
+    propagate_leak_distance_bitset(
+        &solid,
         dimensions,
         spacing,
-        visible_labels,
         LEAK_DISTANCE_QUEUE_BYTES / size_of::<u32>(),
         cancel,
     )
 }
 
+#[cfg(test)]
 fn propagate_leak_distance_with_queue_limit(
     occupancy: &[u8],
     dimensions: [usize; 3],
     spacing: &[f64; 3],
     visible_labels: LabelMask,
+    maximum_queued: usize,
+    cancel: &CancellationToken,
+) -> Result<LeakDistanceField> {
+    let solid = VoxelBitSet::from_occupancy_visible(occupancy, visible_labels)?;
+    propagate_leak_distance_bitset(&solid, dimensions, spacing, maximum_queued, cancel)
+}
+
+fn propagate_leak_distance_bitset(
+    solid: &VoxelBitSet,
+    dimensions: [usize; 3],
+    spacing: &[f64; 3],
     maximum_queued: usize,
     cancel: &CancellationToken,
 ) -> Result<LeakDistanceField> {
@@ -1388,19 +1567,505 @@ fn propagate_leak_distance_with_queue_limit(
             .round()
             .clamp(1.0, f64::from(MAX_LEAK_DISTANCE_STEPS)) as u16
     });
-
-    let distance_bytes = occupancy
-        .len()
+    let voxel_count = solid.len;
+    let distance_bytes = voxel_count
         .checked_mul(size_of::<u16>())
         .ok_or(AppError::Allocation { bytes: usize::MAX })?;
     let mut steps = Vec::new();
     steps
-        .try_reserve_exact(occupancy.len())
+        .try_reserve_exact(voxel_count)
         .map_err(|_| AppError::Allocation {
             bytes: distance_bytes,
         })?;
-    steps.resize(occupancy.len(), SEALED_LEAK_DISTANCE);
+    steps.resize(voxel_count, SEALED_LEAK_DISTANCE);
 
+    let [nx, ny, _] = dimensions;
+    let plane = nx
+        .checked_mul(ny)
+        .ok_or(AppError::Allocation { bytes: usize::MAX })?;
+
+    let isotropic = axis_steps[0] == axis_steps[1] && axis_steps[1] == axis_steps[2];
+    let degraded = if isotropic {
+        if dimensions[2] >= 4
+            && dimensions[0] <= u16::MAX as usize
+            && dimensions[1] <= u16::MAX as usize
+            && voxel_count >= 32_768
+            && maximum_queued >= 65_536
+        {
+            propagate_isotropic_bfs_parallel_z(
+                solid,
+                dimensions,
+                plane,
+                axis_steps[0],
+                maximum_queued,
+                &mut steps,
+                cancel,
+            )?
+        } else {
+            propagate_isotropic_bfs(
+                solid,
+                dimensions,
+                plane,
+                axis_steps[0],
+                maximum_queued,
+                &mut steps,
+                cancel,
+            )?
+        }
+    } else {
+        propagate_anisotropic_dijkstra(
+            solid,
+            dimensions,
+            plane,
+            axis_steps,
+            maximum_queued,
+            &mut steps,
+            cancel,
+        )?
+    };
+
+    if degraded {
+        let exterior = classify_exterior_empty_bitset(solid, dimensions, cancel)?;
+        for (index, step) in steps.iter_mut().enumerate() {
+            if index.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                cancel.check()?;
+            }
+            if *step == SEALED_LEAK_DISTANCE && exterior.contains(index) {
+                *step = MAX_LEAK_DISTANCE_STEPS;
+            }
+        }
+    }
+
+    Ok(LeakDistanceField {
+        steps,
+        distance_scale,
+        degraded,
+    })
+}
+
+fn push_packed_frontier(
+    frontier: &mut Vec<u32>,
+    value: u32,
+    queued: &mut usize,
+    maximum_queued: usize,
+) -> Result<bool> {
+    if *queued == maximum_queued {
+        return Ok(false);
+    }
+    if frontier.len() == frontier.capacity() {
+        let additional = (64 * 1024).min((maximum_queued - *queued).max(1));
+        frontier
+            .try_reserve(additional)
+            .map_err(|_| AppError::Allocation {
+                bytes: (*queued + additional) * size_of::<u32>(),
+            })?;
+    }
+    frontier.push(value);
+    *queued += 1;
+    Ok(true)
+}
+
+fn propagate_isotropic_bfs_parallel_z(
+    solid: &VoxelBitSet,
+    dimensions: [usize; 3],
+    plane: usize,
+    step: u16,
+    maximum_queued: usize,
+    steps: &mut [u16],
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let [nx, ny, nz] = dimensions;
+    let mut current_by_z: Vec<Vec<u32>> = vec![Vec::new(); nz];
+    let mut next_by_z: Vec<Vec<u32>> = vec![Vec::new(); nz];
+
+    let degraded = AtomicBool::new(false);
+    let initial_queued = AtomicUsize::new(0);
+
+    // Seed all six boundary faces in parallel across z-planes.
+    let seed_result: Result<()> = steps
+        .par_chunks_mut(plane)
+        .zip(current_by_z.par_iter_mut())
+        .enumerate()
+        .try_for_each(|(z, (steps_z, frontier))| {
+            cancel.check()?;
+            if degraded.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let z_base = z * plane;
+            let is_z_boundary = z == 0 || z + 1 == nz;
+            let mut local_added = 0_usize;
+
+            let mut seed_cell = |x: usize, y: usize| -> Result<bool> {
+                let idx = y * nx + x;
+                if steps_z[idx] != SEALED_LEAK_DISTANCE || solid.contains(z_base + idx) {
+                    return Ok(true);
+                }
+                steps_z[idx] = 0;
+                if frontier.len() == frontier.capacity() {
+                    let add = frontier.capacity().clamp(256, 16_384);
+                    frontier
+                        .try_reserve(add)
+                        .map_err(|_| AppError::Allocation {
+                            bytes: (frontier.len() + add) * size_of::<u32>(),
+                        })?;
+                }
+                frontier.push((x as u32) | ((y as u32) << 16));
+                local_added += 1;
+                if local_added.is_multiple_of(4_096) {
+                    let total = initial_queued.fetch_add(4_096, Ordering::Relaxed) + 4_096;
+                    if total > maximum_queued {
+                        degraded.store(true, Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+
+            if is_z_boundary {
+                for y in 0..ny {
+                    if y.is_multiple_of(64) {
+                        cancel.check()?;
+                    }
+                    for x in 0..nx {
+                        if !seed_cell(x, y)? {
+                            return Ok(());
+                        }
+                    }
+                }
+            } else {
+                for x in 0..nx {
+                    if !seed_cell(x, 0)? {
+                        return Ok(());
+                    }
+                    if ny > 1 && !seed_cell(x, ny - 1)? {
+                        return Ok(());
+                    }
+                }
+                for y in 1..ny.saturating_sub(1) {
+                    if !seed_cell(0, y)? {
+                        return Ok(());
+                    }
+                    if nx > 1 && !seed_cell(nx - 1, y)? {
+                        return Ok(());
+                    }
+                }
+            }
+            let rem = local_added % 4_096;
+            if rem != 0 {
+                let total = initial_queued.fetch_add(rem, Ordering::Relaxed) + rem;
+                if total > maximum_queued {
+                    degraded.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        });
+    seed_result?;
+    if degraded.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+
+    let mut level = 0_u16;
+    while current_by_z.iter().any(|plane_vec| !plane_vec.is_empty()) {
+        cancel.check()?;
+        let next_level = level.saturating_add(step).min(MAX_LEAK_DISTANCE_STEPS);
+        let wave_queued = AtomicUsize::new(0);
+        let current_ref = &current_by_z;
+
+        let wave_result: Result<()> = steps
+            .par_chunks_mut(plane)
+            .zip(next_by_z.par_iter_mut())
+            .enumerate()
+            .try_for_each(|(z, (steps_z, next_z))| {
+                next_z.clear();
+                let cur_0 = &current_ref[z];
+                let cur_m: &[u32] = if z > 0 { &current_ref[z - 1] } else { &[] };
+                let cur_p: &[u32] = if z + 1 < nz { &current_ref[z + 1] } else { &[] };
+                if cur_0.is_empty() && cur_m.is_empty() && cur_p.is_empty() {
+                    if next_z.capacity() > 0 {
+                        *next_z = Vec::new();
+                    }
+                    return Ok(());
+                }
+                if degraded.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let z_base = z * plane;
+                let mut local_added = 0_usize;
+
+                macro_rules! try_visit {
+                    ($idx:expr, $packed:expr) => {
+                        let idx = $idx;
+                        if steps_z[idx] == SEALED_LEAK_DISTANCE && !solid.contains(z_base + idx) {
+                            steps_z[idx] = next_level;
+                            if next_z.len() == next_z.capacity() {
+                                let add = next_z.capacity().clamp(256, 16_384);
+                                next_z.try_reserve(add).map_err(|_| AppError::Allocation {
+                                    bytes: (next_z.len() + add) * size_of::<u32>(),
+                                })?;
+                            }
+                            next_z.push($packed);
+                            local_added += 1;
+                            if local_added.is_multiple_of(4_096) {
+                                let total = wave_queued.fetch_add(4_096, Ordering::Relaxed) + 4_096;
+                                if total > maximum_queued {
+                                    degraded.store(true, Ordering::Relaxed);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    };
+                }
+
+                // Cross-plane arrivals from z - 1 and z + 1 land at the same (x, y).
+                for &packed in cur_m {
+                    let x = (packed & 0xffff) as usize;
+                    let y = (packed >> 16) as usize;
+                    try_visit!(y * nx + x, packed);
+                }
+                for &packed in cur_p {
+                    let x = (packed & 0xffff) as usize;
+                    let y = (packed >> 16) as usize;
+                    try_visit!(y * nx + x, packed);
+                }
+                // In-plane arrivals from z expand to the 4 orthogonal neighbors.
+                for (i, &packed) in cur_0.iter().enumerate() {
+                    if i.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                        cancel.check()?;
+                        if degraded.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                    }
+                    let x = (packed & 0xffff) as usize;
+                    let y = (packed >> 16) as usize;
+                    let idx = y * nx + x;
+                    if x > 0 {
+                        try_visit!(idx - 1, packed - 1);
+                    }
+                    if x + 1 < nx {
+                        try_visit!(idx + 1, packed + 1);
+                    }
+                    if y > 0 {
+                        try_visit!(idx - nx, packed - (1 << 16));
+                    }
+                    if y + 1 < ny {
+                        try_visit!(idx + nx, packed + (1 << 16));
+                    }
+                }
+                let rem = local_added % 4_096;
+                if rem != 0 {
+                    let total = wave_queued.fetch_add(rem, Ordering::Relaxed) + rem;
+                    if total > maximum_queued {
+                        degraded.store(true, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            });
+        wave_result?;
+        if degraded.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        std::mem::swap(&mut current_by_z, &mut next_by_z);
+        level = next_level;
+    }
+
+    Ok(false)
+}
+
+fn propagate_isotropic_bfs(
+    solid: &VoxelBitSet,
+    dimensions: [usize; 3],
+    plane: usize,
+    step: u16,
+    maximum_queued: usize,
+    steps: &mut [u16],
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let [nx, ny, nz] = dimensions;
+    let pack_coords = nx <= 1024 && ny <= 1024 && nz <= 1024;
+    let mut current: Vec<u32> = Vec::new();
+    let mut next: Vec<u32> = Vec::new();
+    let mut queued = 0_usize;
+    let mut degraded = false;
+
+    let encode = |x: usize, y: usize, z: usize, index: usize| -> u32 {
+        if pack_coords {
+            (x as u32) | ((y as u32) << 10) | ((z as u32) << 20)
+        } else {
+            index as u32
+        }
+    };
+
+    {
+        let mut seed = |x: usize, y: usize, z: usize| -> Result<()> {
+            let index = z * plane + y * nx + x;
+            if solid.contains(index) || steps[index] != SEALED_LEAK_DISTANCE {
+                return Ok(());
+            }
+            steps[index] = 0;
+            if !push_packed_frontier(
+                &mut current,
+                encode(x, y, z, index),
+                &mut queued,
+                maximum_queued,
+            )? {
+                degraded = true;
+            }
+            Ok(())
+        };
+
+        for z in 0..nz {
+            cancel.check()?;
+            for y in 0..ny {
+                seed(0, y, z)?;
+                if nx > 1 {
+                    seed(nx - 1, y, z)?;
+                }
+            }
+        }
+        for z in 0..nz {
+            cancel.check()?;
+            for x in 0..nx {
+                seed(x, 0, z)?;
+                if ny > 1 {
+                    seed(x, ny - 1, z)?;
+                }
+            }
+        }
+        for y in 0..ny {
+            cancel.check()?;
+            for x in 0..nx {
+                seed(x, y, 0)?;
+                if nz > 1 {
+                    seed(x, y, nz - 1)?;
+                }
+            }
+        }
+    }
+
+    if degraded {
+        return Ok(true);
+    }
+
+    let mut level = 0_u16;
+    let mut processed = 0_usize;
+    while !current.is_empty() {
+        let next_level = level.saturating_add(step).min(MAX_LEAK_DISTANCE_STEPS);
+        if pack_coords {
+            for &packed in &current {
+                queued -= 1;
+                processed += 1;
+                if processed.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                    cancel.check()?;
+                }
+                let x = (packed & 0x3ff) as usize;
+                let y = ((packed >> 10) & 0x3ff) as usize;
+                let z = (packed >> 20) as usize;
+                let index = z * plane + y * nx + x;
+
+                macro_rules! visit_packed {
+                    ($nx_idx:expr, $px:expr) => {
+                        let neighbor = $nx_idx;
+                        if steps[neighbor] == SEALED_LEAK_DISTANCE && !solid.contains(neighbor) {
+                            steps[neighbor] = next_level;
+                            if !push_packed_frontier(&mut next, $px, &mut queued, maximum_queued)? {
+                                degraded = true;
+                                break;
+                            }
+                        }
+                    };
+                }
+
+                if x > 0 {
+                    visit_packed!(index - 1, packed - 1);
+                }
+                if x + 1 < nx {
+                    visit_packed!(index + 1, packed + 1);
+                }
+                if y > 0 {
+                    visit_packed!(index - nx, packed - (1 << 10));
+                }
+                if y + 1 < ny {
+                    visit_packed!(index + nx, packed + (1 << 10));
+                }
+                if z > 0 {
+                    visit_packed!(index - plane, packed - (1 << 20));
+                }
+                if z + 1 < nz {
+                    visit_packed!(index + plane, packed + (1 << 20));
+                }
+            }
+        } else {
+            for &entry in &current {
+                queued -= 1;
+                processed += 1;
+                if processed.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                    cancel.check()?;
+                }
+                let index = entry as usize;
+                let z = index / plane;
+                let within_plane = index % plane;
+                let y = within_plane / nx;
+                let x = within_plane % nx;
+
+                macro_rules! visit_linear {
+                    ($nx_idx:expr) => {
+                        let neighbor = $nx_idx;
+                        if steps[neighbor] == SEALED_LEAK_DISTANCE && !solid.contains(neighbor) {
+                            steps[neighbor] = next_level;
+                            if !push_packed_frontier(
+                                &mut next,
+                                neighbor as u32,
+                                &mut queued,
+                                maximum_queued,
+                            )? {
+                                degraded = true;
+                                break;
+                            }
+                        }
+                    };
+                }
+
+                if x > 0 {
+                    visit_linear!(index - 1);
+                }
+                if x + 1 < nx {
+                    visit_linear!(index + 1);
+                }
+                if y > 0 {
+                    visit_linear!(index - nx);
+                }
+                if y + 1 < ny {
+                    visit_linear!(index + nx);
+                }
+                if z > 0 {
+                    visit_linear!(index - plane);
+                }
+                if z + 1 < nz {
+                    visit_linear!(index + plane);
+                }
+            }
+        }
+        if degraded {
+            return Ok(true);
+        }
+        current.clear();
+        std::mem::swap(&mut current, &mut next);
+        level = next_level;
+    }
+
+    Ok(false)
+}
+
+fn propagate_anisotropic_dijkstra(
+    solid: &VoxelBitSet,
+    dimensions: [usize; 3],
+    plane: usize,
+    axis_steps: [u16; 3],
+    maximum_queued: usize,
+    steps: &mut [u16],
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let [nx, ny, nz] = dimensions;
     let bucket_count = usize::from(MAX_LEAK_DISTANCE_STEPS) + 1;
     let bucket_bytes = bucket_count
         .checked_mul(size_of::<Vec<u32>>())
@@ -1415,14 +2080,10 @@ fn propagate_leak_distance_with_queue_limit(
 
     let mut queued = 0_usize;
     let mut degraded = false;
-    let [nx, ny, nz] = dimensions;
-    let plane = nx
-        .checked_mul(ny)
-        .ok_or(AppError::Allocation { bytes: usize::MAX })?;
 
     {
         let mut seed = |index: usize| -> Result<()> {
-            if visible_labels.contains(occupancy[index]) || steps[index] != SEALED_LEAK_DISTANCE {
+            if solid.contains(index) || steps[index] != SEALED_LEAK_DISTANCE {
                 return Ok(());
             }
             steps[index] = 0;
@@ -1496,7 +2157,7 @@ fn propagate_leak_distance_with_queue_limit(
                     let Some(neighbor) = neighbor else {
                         continue;
                     };
-                    if visible_labels.contains(occupancy[neighbor]) {
+                    if solid.contains(neighbor) {
                         continue;
                     }
                     let candidate = level
@@ -1523,9 +2184,6 @@ fn propagate_leak_distance_with_queue_limit(
                     break;
                 }
             }
-            // Distances only move to higher buckets, so this level can never
-            // receive another entry. Release its peak frontier allocation now
-            // instead of retaining every processed level for the whole volume.
             buckets[usize::from(level)] = Vec::new();
             if degraded {
                 break;
@@ -1533,24 +2191,232 @@ fn propagate_leak_distance_with_queue_limit(
         }
     }
 
-    if degraded {
-        drop(buckets);
-        let exterior = classify_exterior_empty(occupancy, dimensions, visible_labels, cancel)?;
-        for (index, step) in steps.iter_mut().enumerate() {
-            if index.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+    Ok(degraded)
+}
+
+fn classify_exterior_empty_bitset(
+    solid: &VoxelBitSet,
+    dimensions: [usize; 3],
+    cancel: &CancellationToken,
+) -> Result<VoxelBitSet> {
+    let [nx, ny, nz] = dimensions;
+    let plane = nx
+        .checked_mul(ny)
+        .ok_or(AppError::Allocation { bytes: usize::MAX })?;
+    let mut exterior = VoxelBitSet::zeroed(solid.len)?;
+    let mut stack = Vec::new();
+
+    for z in 0..nz {
+        cancel.check()?;
+        for y in 0..ny {
+            if y.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
                 cancel.check()?;
             }
-            if *step == SEALED_LEAK_DISTANCE && exterior.contains(index) {
-                *step = MAX_LEAK_DISTANCE_STEPS;
+            let row = z * plane + y * nx;
+            flood_exterior_seed_bitset(row, solid, dimensions, &mut exterior, &mut stack, cancel)?;
+            if nx > 1 {
+                flood_exterior_seed_bitset(
+                    row + nx - 1,
+                    solid,
+                    dimensions,
+                    &mut exterior,
+                    &mut stack,
+                    cancel,
+                )?;
+            }
+        }
+    }
+    for z in 0..nz {
+        cancel.check()?;
+        let plane_start = z * plane;
+        for x in 0..nx {
+            if x.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                cancel.check()?;
+            }
+            flood_exterior_seed_bitset(
+                plane_start + x,
+                solid,
+                dimensions,
+                &mut exterior,
+                &mut stack,
+                cancel,
+            )?;
+            if ny > 1 {
+                flood_exterior_seed_bitset(
+                    plane_start + (ny - 1) * nx + x,
+                    solid,
+                    dimensions,
+                    &mut exterior,
+                    &mut stack,
+                    cancel,
+                )?;
+            }
+        }
+    }
+    for y in 0..ny {
+        cancel.check()?;
+        let row = y * nx;
+        for x in 0..nx {
+            if x.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                cancel.check()?;
+            }
+            flood_exterior_seed_bitset(
+                row + x,
+                solid,
+                dimensions,
+                &mut exterior,
+                &mut stack,
+                cancel,
+            )?;
+            if nz > 1 {
+                flood_exterior_seed_bitset(
+                    (nz - 1) * plane + row + x,
+                    solid,
+                    dimensions,
+                    &mut exterior,
+                    &mut stack,
+                    cancel,
+                )?;
             }
         }
     }
 
-    Ok(LeakDistanceField {
-        steps,
-        distance_scale,
-        degraded,
-    })
+    Ok(exterior)
+}
+
+fn flood_exterior_seed_bitset(
+    seed: usize,
+    solid: &VoxelBitSet,
+    dimensions: [usize; 3],
+    exterior: &mut VoxelBitSet,
+    stack: &mut Vec<u32>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if solid.contains(seed) || exterior.contains(seed) {
+        return Ok(());
+    }
+    push_flood_seed(stack, seed)?;
+    let [nx, ny, _] = dimensions;
+    let plane = nx * ny;
+
+    let mut processed_spans = 0_usize;
+    while let Some(seed) = stack.pop() {
+        if processed_spans.is_multiple_of(1024) {
+            cancel.check()?;
+        }
+        processed_spans += 1;
+        let seed = seed as usize;
+        if solid.contains(seed) || exterior.contains(seed) {
+            continue;
+        }
+        let z = seed / plane;
+        let within_plane = seed % plane;
+        let y = within_plane / nx;
+        let x = within_plane % nx;
+        let row = seed - x;
+
+        let mut first_x = x;
+        while first_x > 0 {
+            if first_x.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                cancel.check()?;
+            }
+            let candidate = row + first_x - 1;
+            if solid.contains(candidate) || exterior.contains(candidate) {
+                break;
+            }
+            first_x -= 1;
+        }
+        let mut last_x = x;
+        while last_x + 1 < nx {
+            if last_x.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+                cancel.check()?;
+            }
+            let candidate = row + last_x + 1;
+            if solid.contains(candidate) || exterior.contains(candidate) {
+                break;
+            }
+            last_x += 1;
+        }
+        exterior.fill(row + first_x, row + last_x + 1, true);
+
+        if y > 0 {
+            enqueue_projected_segments_bitset(
+                row - nx,
+                first_x,
+                last_x,
+                solid,
+                exterior,
+                stack,
+                cancel,
+            )?;
+        }
+        if y + 1 < ny {
+            enqueue_projected_segments_bitset(
+                row + nx,
+                first_x,
+                last_x,
+                solid,
+                exterior,
+                stack,
+                cancel,
+            )?;
+        }
+        if z > 0 {
+            enqueue_projected_segments_bitset(
+                row - plane,
+                first_x,
+                last_x,
+                solid,
+                exterior,
+                stack,
+                cancel,
+            )?;
+        }
+        if z + 1 < dimensions[2] {
+            enqueue_projected_segments_bitset(
+                row + plane,
+                first_x,
+                last_x,
+                solid,
+                exterior,
+                stack,
+                cancel,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_projected_segments_bitset(
+    row: usize,
+    first_x: usize,
+    last_x: usize,
+    solid: &VoxelBitSet,
+    exterior: &VoxelBitSet,
+    stack: &mut Vec<u32>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut x = first_x;
+    while x <= last_x {
+        if x.is_multiple_of(CANCELLATION_CHECK_INTERVAL) {
+            cancel.check()?;
+        }
+        let index = row + x;
+        if solid.contains(index) || exterior.contains(index) {
+            x += 1;
+            continue;
+        }
+        push_flood_seed(stack, index)?;
+        x += 1;
+        while x <= last_x {
+            let index = row + x;
+            if solid.contains(index) || exterior.contains(index) {
+                break;
+            }
+            x += 1;
+        }
+    }
+    Ok(())
 }
 
 fn leak_distance_scale(dimensions: [usize; 3], spacing: &[f64; 3]) -> f64 {
@@ -2052,6 +2918,50 @@ mod tests {
         assert_eq!(field.steps()[index([0, 3, 3])], 0);
         assert_eq!(field.steps()[index([2, 2, 2])], MAX_LEAK_DISTANCE_STEPS);
         assert_eq!(field.steps()[index([5, 5, 5])], SEALED_LEAK_DISTANCE);
+    }
+
+    #[test]
+    fn parallel_z_isotropic_bfs_matches_serial_bfs_bit_for_bit() {
+        let dimensions = [32, 32, 32];
+        let voxel_count: usize = dimensions.into_iter().product();
+        let mut random = 0x9e37_79b9_u64;
+        let mut occupancy = Vec::with_capacity(voxel_count);
+        for _ in 0..voxel_count {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            occupancy.push(u8::from(random >> 61 < 3));
+        }
+        let solid =
+            VoxelBitSet::from_occupancy_visible(&occupancy, LabelMask::ALL_NONZERO).unwrap();
+        let cancel = CancellationToken::default();
+        let mut serial_steps = vec![SEALED_LEAK_DISTANCE; voxel_count];
+        let mut parallel_steps = vec![SEALED_LEAK_DISTANCE; voxel_count];
+        let plane = dimensions[0] * dimensions[1];
+        let max_q = LEAK_DISTANCE_QUEUE_BYTES / size_of::<u32>();
+        let serial_degraded = propagate_isotropic_bfs(
+            &solid,
+            dimensions,
+            plane,
+            10,
+            max_q,
+            &mut serial_steps,
+            &cancel,
+        )
+        .unwrap();
+        let parallel_degraded = propagate_isotropic_bfs_parallel_z(
+            &solid,
+            dimensions,
+            plane,
+            10,
+            max_q,
+            &mut parallel_steps,
+            &cancel,
+        )
+        .unwrap();
+        assert!(!serial_degraded);
+        assert!(!parallel_degraded);
+        assert_eq!(parallel_steps, serial_steps);
     }
 
     fn naive_exterior(occupancy: &[u8], dimensions: [usize; 3]) -> Vec<bool> {

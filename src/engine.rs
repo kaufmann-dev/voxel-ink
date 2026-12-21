@@ -21,20 +21,22 @@ use crate::{
     io::{SaveMode, load_path, save_document},
     labels::LabelMask,
     mesh::{
-        ChunkCoord, ChunkInput, CompactQuad, MeshBudgetError, MeshJobTag, MeshMemoryBudget,
-        MeshUpdatePriority, TaggedChunkMesh, bounded_mesh_queue, chunk_grid,
-        invalidated_chunks_for_index_spans, invalidated_chunks_for_indices,
+        ChunkCoord, ChunkInput, ChunkLabelIndex, ChunkMesh, CompactQuad, MeshBudgetError,
+        MeshJobTag, MeshMemoryBudget, MeshUpdatePriority, TaggedChunkMesh, bounded_mesh_queue,
+        chunk_grid, invalidated_chunks_for_index_spans, invalidated_chunks_for_indices,
         invalidated_chunks_for_label_mask, mesh_chunk,
     },
     volume::{
         ChangedVoxels, DocumentSummary, LeakDistanceField, Matrix4, SharedOccupancy, SliceAxis,
-        SliceImage, Tool, VolumeDocument, can_modify_voxel, compute_leak_distance, linear_index,
+        SliceImage, Tool, VolumeDocument, can_modify_voxel, compute_leak_distance_from_bitset,
+        linear_index,
     },
 };
 
 const COMMAND_CAPACITY: usize = 64;
-const EVENT_CAPACITY: usize = 256;
-const MESH_EVENT_BACKLOG_LIMIT: usize = 8;
+const EVENT_CAPACITY: usize = 512;
+const MESH_EVENT_BACKLOG_LIMIT: usize = 48;
+const PENDING_MESH_BACKPRESSURE_LIMIT: usize = 128;
 const PATCH_TILE: u32 = 32;
 const MAX_PREVIEW_VOXELS: usize = 2_000_000;
 const INITIAL_PREVIEW_VOXEL_CAPACITY: usize = 64;
@@ -571,8 +573,10 @@ type LeakLightResult = (u64, u64, u64, Result<LeakDistanceField>);
 struct DirtyChunkQueue {
     grid: [u32; 3],
     limit: usize,
-    order: VecDeque<ChunkCoord>,
+    order: VecDeque<(ChunkCoord, u64)>,
     members: HashSet<ChunkCoord>,
+    generations: HashMap<ChunkCoord, u64>,
+    next_seq: u64,
 }
 
 impl DirtyChunkQueue {
@@ -588,12 +592,13 @@ impl DirtyChunkQueue {
 
     #[must_use]
     fn len(&self) -> usize {
-        self.order.len()
+        self.members.len()
     }
 
     fn clear(&mut self) {
         self.order.clear();
         self.members.clear();
+        self.generations.clear();
     }
 
     fn enqueue_back(&mut self, chunk: ChunkCoord) -> bool {
@@ -603,45 +608,52 @@ impl DirtyChunkQueue {
         if !self.contains_coordinate(chunk) || self.members.len() >= self.limit {
             return false;
         }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         self.members.insert(chunk);
-        self.order.push_back(chunk);
+        self.generations.insert(chunk, seq);
+        self.order.push_back((chunk, seq));
         true
     }
 
     fn promote(&mut self, chunk: ChunkCoord) {
-        if self.members.remove(&chunk) {
-            let position = self
-                .order
-                .iter()
-                .position(|candidate| *candidate == chunk)
-                .expect("dirty chunk membership and order diverged");
-            self.order.remove(position);
-        } else if !self.contains_coordinate(chunk) || self.members.len() >= self.limit {
+        if !self.members.contains(&chunk)
+            && (!self.contains_coordinate(chunk) || self.members.len() >= self.limit)
+        {
             return;
         }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         self.members.insert(chunk);
-        self.order.push_front(chunk);
+        self.generations.insert(chunk, seq);
+        self.order.push_front((chunk, seq));
     }
 
     fn pop_front(&mut self) -> Option<ChunkCoord> {
-        let chunk = self.order.pop_front()?;
-        assert!(
-            self.members.remove(&chunk),
-            "dirty chunk membership and order diverged"
-        );
-        Some(chunk)
+        while let Some((chunk, seq)) = self.order.pop_front() {
+            if self.generations.get(&chunk) == Some(&seq) {
+                self.generations.remove(&chunk);
+                assert!(
+                    self.members.remove(&chunk),
+                    "dirty chunk membership and order diverged"
+                );
+                if self.members.is_empty() {
+                    self.order.clear();
+                }
+                return Some(chunk);
+            }
+        }
+        None
     }
 
     fn remove(&mut self, chunk: ChunkCoord) -> bool {
         if !self.members.remove(&chunk) {
             return false;
         }
-        let position = self
-            .order
-            .iter()
-            .position(|candidate| *candidate == chunk)
-            .expect("dirty chunk membership and order diverged");
-        self.order.remove(position);
+        self.generations.remove(&chunk);
+        if self.members.is_empty() {
+            self.order.clear();
+        }
         true
     }
 
@@ -673,6 +685,9 @@ struct EngineState {
     mesh_in_flight: usize,
     mesh_in_flight_chunks: HashSet<ChunkCoord>,
     mesh_in_flight_priorities: HashMap<ChunkCoord, MeshUpdatePriority>,
+    mesh_in_flight_halo_masks: HashMap<MeshJobTag, LabelMask>,
+    chunk_labels: ChunkLabelIndex,
+    chunk_built_mask: HashMap<ChunkCoord, LabelMask>,
     mesh_dirty: DirtyChunkQueue,
     mesh_live_chunks: HashSet<ChunkCoord>,
     mesh_recovery_chunks: HashSet<ChunkCoord>,
@@ -700,6 +715,8 @@ struct EngineState {
     leak_light_recompute_at: Option<Instant>,
     pending_live_mesh_chunks: VecDeque<(MeshJobTag, Vec<CompactQuad>)>,
     pending_background_mesh_chunks: VecDeque<(MeshJobTag, Vec<CompactQuad>)>,
+    pending_live_chunks: HashMap<ChunkCoord, u64>,
+    pending_background_chunks: HashSet<ChunkCoord>,
 }
 
 impl EngineState {
@@ -735,6 +752,9 @@ impl EngineState {
             mesh_in_flight: 0,
             mesh_in_flight_chunks: HashSet::new(),
             mesh_in_flight_priorities: HashMap::new(),
+            mesh_in_flight_halo_masks: HashMap::new(),
+            chunk_labels: ChunkLabelIndex::default(),
+            chunk_built_mask: HashMap::new(),
             mesh_dirty: DirtyChunkQueue::default(),
             mesh_live_chunks: HashSet::new(),
             mesh_recovery_chunks: HashSet::new(),
@@ -762,6 +782,8 @@ impl EngineState {
             leak_light_recompute_at: None,
             pending_live_mesh_chunks: VecDeque::new(),
             pending_background_mesh_chunks: VecDeque::new(),
+            pending_live_chunks: HashMap::new(),
+            pending_background_chunks: HashSet::new(),
         }
     }
 
@@ -945,25 +967,46 @@ impl EngineState {
         let Some(document) = self.document.as_mut() else {
             return;
         };
-        let changed = document.set_visible_labels(visible);
+        let changed = document.set_visible_labels_indexed(visible, &self.chunk_labels);
         if changed.is_empty() {
             return;
         }
         let revision = document.revision();
         let summary = document.summary();
-        let invalidated = invalidated_chunks_for_label_mask(
-            document.geometry().dimensions,
-            document.view().occupancy,
-            changed,
-        );
+        let affected = if self.chunk_labels.is_empty() {
+            invalidated_chunks_for_label_mask(
+                document.geometry().dimensions,
+                document.view().occupancy,
+                changed,
+            )
+        } else {
+            self.chunk_labels.chunks_intersecting_halo(changed)
+        };
         self.emit(EngineEvent::Summary {
             epoch: self.epoch,
             summary,
         });
-        if !invalidated.is_empty() {
-            self.visibility_generation = self.visibility_generation.saturating_add(1);
-            self.restart_mesh_after_change(invalidated, revision);
+        if affected.is_empty() {
+            return;
         }
+        self.visibility_generation = self.visibility_generation.saturating_add(1);
+        let chunks_to_remesh = if self.chunk_labels.is_empty() {
+            affected
+        } else {
+            let mut remesh = Vec::new();
+            for chunk in affected {
+                let core_eff = self.chunk_labels.core_mask(chunk).intersection(visible);
+                let halo_eff = self.chunk_labels.halo_mask(chunk).intersection(visible);
+                if core_eff.is_empty() || self.chunk_built_mask.get(&chunk) == Some(&halo_eff) {
+                    self.mesh_dirty.remove(chunk);
+                    self.mesh_live_chunks.remove(&chunk);
+                    continue;
+                }
+                remesh.push(chunk);
+            }
+            remesh
+        };
+        self.restart_mesh_after_visibility_change(chunks_to_remesh, revision, visible);
     }
 
     fn add_label(&mut self, id: Option<u8>, name: String) {
@@ -1031,27 +1074,20 @@ impl EngineState {
         self.leak_light_compute_key = Some((revision, visibility_generation));
         let dimensions = document.geometry().dimensions;
         let spacing = document.geometry().spacing;
-        let visible_labels = document.visible_labels();
-        let mut occupancy = Vec::new();
-        let source = document.view().occupancy;
-        if occupancy.try_reserve_exact(source.len()).is_err() {
-            self.leak_light_compute_key = None;
-            self.emit_error(
-                None,
-                AppError::Allocation {
-                    bytes: source.len(),
-                },
-            );
-            self.emit_leak_light_status(LeakLightStatus::Off);
-            return;
-        }
-        occupancy.extend_from_slice(source);
+        let solid = match document.shared_occupancy().snapshot_bitset() {
+            Ok(solid) => solid,
+            Err(error) => {
+                self.leak_light_compute_key = None;
+                self.emit_error(None, error);
+                self.emit_leak_light_status(LeakLightStatus::Off);
+                return;
+            }
+        };
         let cancel = self.leak_light_cancel.clone();
         let sender = self.leak_light_tx.clone();
         self.emit_leak_light_status(LeakLightStatus::Computing);
         rayon::spawn(move || {
-            let result =
-                compute_leak_distance(&occupancy, dimensions, &spacing, visible_labels, &cancel);
+            let result = compute_leak_distance_from_bitset(&solid, dimensions, &spacing, &cancel);
             let _ = sender.send((epoch, revision, generation, result));
         });
     }
@@ -1153,6 +1189,13 @@ impl EngineState {
                 self.leak_light_compute_key = None;
                 self.visibility_generation = 0;
                 self.epoch = self.epoch.saturating_add(1);
+                let chunk_labels = ChunkLabelIndex::build(
+                    document.geometry().dimensions,
+                    document.view().occupancy,
+                );
+                self.chunk_labels = chunk_labels;
+                self.chunk_built_mask.clear();
+                self.mesh_in_flight_halo_masks.clear();
                 self.document = Some(document);
                 self.stroke = None;
                 self.leak_distance_field = None;
@@ -1261,6 +1304,7 @@ impl EngineState {
                 if added_voxels == 0 {
                     self.resume_mesh_after_cancel();
                 } else {
+                    self.invalidate_chunk_metadata(&invalidated);
                     self.restart_mesh_after_change(invalidated, revision);
                 }
                 self.emit(EngineEvent::CavitiesFilled {
@@ -1298,6 +1342,9 @@ impl EngineState {
         self.leak_light_compute_key = None;
         self.visibility_generation = 0;
         self.document = None;
+        self.chunk_labels.clear();
+        self.chunk_built_mask.clear();
+        self.mesh_in_flight_halo_masks.clear();
         self.leak_distance_field = None;
         self.leak_light_recompute_at = None;
         self.epoch = self.epoch.saturating_add(1);
@@ -1316,8 +1363,7 @@ impl EngineState {
         self.last_live_feedback_generation = 0;
         self.last_live_feedback_at = None;
         self.mesh_budget.clear();
-        self.pending_live_mesh_chunks.clear();
-        self.pending_background_mesh_chunks.clear();
+        self.clear_pending_mesh_chunks();
         self.emit(EngineEvent::DocumentClosed { epoch: self.epoch });
     }
 
@@ -1582,6 +1628,7 @@ impl EngineState {
             });
         }
         if !newly_affected.is_empty() {
+            self.invalidate_chunk_metadata(&newly_affected);
             self.preempt_mesh_for_live_feedback();
         }
         self.promote_live_mesh_chunks(newly_affected);
@@ -1857,6 +1904,7 @@ impl EngineState {
                 patch,
             });
         }
+        self.invalidate_chunk_metadata(&invalidated);
         self.restart_mesh_after_change(invalidated, revision);
         self.emit_edit_finished(edit_id, EditOutcome::Completed);
     }
@@ -1897,6 +1945,7 @@ impl EngineState {
             epoch: self.epoch,
             summary,
         });
+        self.invalidate_chunk_metadata(&invalidated);
         self.restart_mesh_after_change(invalidated, revision);
         self.emit_edit_finished(edit_id, EditOutcome::Completed);
     }
@@ -1944,6 +1993,7 @@ impl EngineState {
             (summary, revision, slices)
         });
         let affected = affected.into_iter().collect::<Vec<_>>();
+        self.invalidate_chunk_metadata(&affected);
         let mut preserved_live = if affected.is_empty() {
             HashSet::new()
         } else {
@@ -2050,6 +2100,7 @@ impl EngineState {
             revision,
             slices,
         });
+        self.invalidate_chunk_metadata(&invalidated);
         self.restart_mesh_after_change(invalidated, revision);
     }
 
@@ -2083,7 +2134,26 @@ impl EngineState {
             revision,
             slices,
         });
+        self.invalidate_chunk_metadata(&invalidated);
         self.restart_mesh_after_change(invalidated, revision);
+    }
+
+    fn invalidate_chunk_metadata(&mut self, chunks: &[ChunkCoord]) {
+        if chunks.is_empty() {
+            return;
+        }
+        if !self.chunk_labels.is_empty()
+            && let Some(document) = &self.document
+        {
+            self.chunk_labels.update_chunks(
+                document.geometry().dimensions,
+                document.view().occupancy,
+                chunks.iter().copied(),
+            );
+        }
+        for chunk in chunks {
+            self.chunk_built_mask.remove(chunk);
+        }
     }
 
     fn reset_mesh_preview(&mut self) {
@@ -2098,8 +2168,9 @@ impl EngineState {
         self.last_live_feedback_generation = 0;
         self.last_live_feedback_at = None;
         self.mesh_budget.clear();
-        self.pending_live_mesh_chunks.clear();
-        self.pending_background_mesh_chunks.clear();
+        self.chunk_built_mask.clear();
+        self.mesh_in_flight_halo_masks.clear();
+        self.clear_pending_mesh_chunks();
         self.preview_too_complex = false;
         self.mesh_cancel = CancellationToken::default();
         self.mesh_background_cancel = CancellationToken::default();
@@ -2168,6 +2239,53 @@ impl EngineState {
             epoch: self.epoch,
             revision,
             chunks: invalidated,
+        });
+        self.leak_light_recompute_at = Some(Instant::now() + LEAK_LIGHT_RECOMPUTE_DEBOUNCE);
+        self.emit_leak_light_status(LeakLightStatus::Computing);
+    }
+
+    fn restart_mesh_after_visibility_change(
+        &mut self,
+        chunks_to_remesh: Vec<ChunkCoord>,
+        revision: u64,
+        visible: LabelMask,
+    ) {
+        self.mesh_cancel.cancel();
+        self.mesh_background_cancel.cancel();
+        self.leak_light_cancel.cancel();
+        self.leak_light_compute_key = None;
+        self.leak_light_generation = self.leak_light_generation.saturating_add(1);
+        self.mesh_cancel = CancellationToken::default();
+        self.mesh_background_cancel = CancellationToken::default();
+        self.progressive_live_jobs.clear();
+        if self.document.is_none() {
+            return;
+        }
+        let mut preserved_live = self.requeue_pending_mesh_chunks();
+        preserved_live.extend(self.requeue_in_flight_mesh_chunks());
+        let invalidated_set = chunks_to_remesh.iter().copied().collect::<HashSet<_>>();
+        preserved_live.retain(|chunk| {
+            if invalidated_set.contains(chunk) {
+                return false;
+            }
+            if !self.chunk_labels.is_empty() {
+                let core_eff = self.chunk_labels.core_mask(*chunk).intersection(visible);
+                let halo_eff = self.chunk_labels.halo_mask(*chunk).intersection(visible);
+                if core_eff.is_empty() || self.chunk_built_mask.get(chunk) == Some(&halo_eff) {
+                    self.mesh_dirty.remove(*chunk);
+                    self.mesh_live_chunks.remove(chunk);
+                    return false;
+                }
+            }
+            true
+        });
+        self.prioritize_mesh_near_cursor();
+        self.promote_live_mesh_chunks(preserved_live);
+        self.promote_live_mesh_chunks(chunks_to_remesh.iter().copied());
+        self.emit(EngineEvent::MeshInvalidated {
+            epoch: self.epoch,
+            revision,
+            chunks: chunks_to_remesh,
         });
         self.leak_light_recompute_at = Some(Instant::now() + LEAK_LIGHT_RECOMPUTE_DEBOUNCE);
         self.emit_leak_light_status(LeakLightStatus::Computing);
@@ -2242,6 +2360,8 @@ impl EngineState {
             let queued = self.mesh_dirty.enqueue_back(tag.chunk);
             debug_assert!(queued);
         }
+        self.pending_live_chunks.clear();
+        self.pending_background_chunks.clear();
         preserved_live
     }
 
@@ -2336,7 +2456,7 @@ impl EngineState {
 
     fn dispatch_mesh_jobs(&mut self) {
         if (self.preview_too_complex && self.mesh_recovery_chunks.is_empty())
-            || (self.has_pending_mesh_chunks()
+            || (self.pending_mesh_chunk_count() >= PENDING_MESH_BACKPRESSURE_LIMIT
                 && self.mesh_live_chunks.is_empty()
                 && self.mesh_recovery_chunks.is_empty())
         {
@@ -2351,7 +2471,7 @@ impl EngineState {
             {
                 break;
             }
-            if self.has_pending_mesh_chunks()
+            if self.pending_mesh_chunk_count() >= PENDING_MESH_BACKPRESSURE_LIMIT
                 && self.mesh_live_chunks.is_empty()
                 && self.mesh_recovery_chunks.is_empty()
             {
@@ -2393,6 +2513,62 @@ impl EngineState {
             let Some(document) = &self.document else {
                 break;
             };
+            let visible = document.visible_labels();
+            let has_label_index = !self.chunk_labels.is_empty();
+            let core_eff = if has_label_index {
+                self.chunk_labels.core_mask(chunk).intersection(visible)
+            } else {
+                LabelMask::ALL_NONZERO
+            };
+            let halo_mask = if has_label_index {
+                self.chunk_labels.halo_mask(chunk)
+            } else {
+                LabelMask::ALL_NONZERO
+            };
+            let halo_eff = halo_mask.intersection(visible);
+
+            if has_label_index && core_eff.is_empty() {
+                if priority == MeshUpdatePriority::Background
+                    && !self.mesh_budget.contains(chunk)
+                    && self.mesh_scan_total > 1
+                    && !self.mesh_recovery_chunks.contains(&chunk)
+                {
+                    continue;
+                }
+                let generation = self
+                    .mesh_generations
+                    .get(&chunk)
+                    .copied()
+                    .unwrap_or(self.mesh_pass_generation);
+                let tag = MeshJobTag {
+                    document_epoch: self.epoch,
+                    revision: document.revision(),
+                    chunk_generation: generation,
+                    edit_generation,
+                    chunk,
+                };
+                self.mesh_in_flight += 1;
+                self.mesh_in_flight_chunks.insert(chunk);
+                self.mesh_in_flight_priorities.insert(chunk, priority);
+                self.handle_mesh_result((
+                    tag,
+                    priority,
+                    Ok(TaggedChunkMesh {
+                        tag,
+                        mesh: ChunkMesh::default(),
+                    }),
+                ));
+                continue;
+            }
+
+            if has_label_index
+                && priority == MeshUpdatePriority::Background
+                && self.chunk_built_mask.get(&chunk) == Some(&halo_eff)
+                && !self.mesh_recovery_chunks.contains(&chunk)
+            {
+                continue;
+            }
+
             let generation = self
                 .mesh_generations
                 .get(&chunk)
@@ -2409,10 +2585,15 @@ impl EngineState {
                 MeshUpdatePriority::Background => self.mesh_background_cancel.clone(),
                 MeshUpdatePriority::Live => self.mesh_cancel.clone(),
             };
+            let copy_mask = if has_label_index && halo_mask.is_subset_of(visible) {
+                LabelMask::ALL_NONZERO
+            } else {
+                visible
+            };
             let input = match ChunkInput::copy_from_volume_visible(
                 document.geometry().dimensions,
                 document.view().occupancy,
-                document.visible_labels(),
+                copy_mask,
                 chunk,
                 &cancel,
             ) {
@@ -2441,6 +2622,9 @@ impl EngineState {
             self.mesh_in_flight += 1;
             self.mesh_in_flight_chunks.insert(chunk);
             self.mesh_in_flight_priorities.insert(chunk, priority);
+            if has_label_index {
+                self.mesh_in_flight_halo_masks.insert(tag, halo_eff);
+            }
             if priority == MeshUpdatePriority::Live {
                 self.progressive_live_jobs.insert(tag);
             }
@@ -2498,6 +2682,7 @@ impl EngineState {
         self.mesh_in_flight = self.mesh_in_flight.saturating_sub(1);
         self.mesh_in_flight_chunks.remove(&tag.chunk);
         self.mesh_in_flight_priorities.remove(&tag.chunk);
+        let built_halo_mask = self.mesh_in_flight_halo_masks.remove(&tag);
         let progressive_live = self.progressive_live_jobs.remove(&tag);
         let recovery_result = self.mesh_recovery_chunks.contains(&tag.chunk);
         if self.mesh_recovery_edit.is_some() && !recovery_result {
@@ -2572,11 +2757,18 @@ impl EngineState {
             self.maybe_finish_mesh_recovery();
             return;
         }
-        if self
-            .mesh_budget
-            .try_replace_mesh_or_cancel(tag.chunk, &tagged.mesh, &self.mesh_cancel)
-            .is_err()
+        let visible = document.visible_labels();
+        let revision = document.revision();
+        let mut budget_result = self.mesh_budget.try_replace_mesh(tag.chunk, &tagged.mesh);
+        if matches!(budget_result, Err(MeshBudgetError::Limit { .. }))
+            && self.evict_hidden_chunks_for_budget(visible, revision, tag.chunk)
         {
+            budget_result = self.mesh_budget.try_replace_mesh(tag.chunk, &tagged.mesh);
+        }
+        if let Err(error) = budget_result {
+            if matches!(error, MeshBudgetError::Limit { .. }) {
+                self.mesh_cancel.cancel();
+            }
             self.mesh_background_cancel.cancel();
             self.preview_too_complex = true;
             self.mesh_dirty.clear();
@@ -2584,9 +2776,14 @@ impl EngineState {
             self.mesh_scan_promoted.clear();
             self.emit(EngineEvent::PreviewTooComplex {
                 epoch: self.epoch,
-                revision: document.revision(),
+                revision,
             });
             return;
+        }
+        if let Some(mask) = built_halo_mask {
+            self.chunk_built_mask.insert(tag.chunk, mask);
+        } else if tagged.mesh.quads.is_empty() {
+            self.chunk_built_mask.remove(&tag.chunk);
         }
         self.queue_mesh_chunk(tagged.tag, tagged.mesh.quads, priority);
         if priority == MeshUpdatePriority::Live && self.stroke.is_some() {
@@ -2594,6 +2791,54 @@ impl EngineState {
                 self.last_live_feedback_generation.max(tag.edit_generation);
             self.last_live_feedback_at = Some(Instant::now());
         }
+    }
+
+    fn evict_hidden_chunks_for_budget(
+        &mut self,
+        visible: LabelMask,
+        revision: u64,
+        protected: ChunkCoord,
+    ) -> bool {
+        if self.chunk_labels.is_empty() {
+            return false;
+        }
+        let hidden: Vec<ChunkCoord> = self
+            .mesh_budget
+            .resident_chunks()
+            .filter(|&chunk| {
+                chunk != protected
+                    && !self.mesh_recovery_chunks.contains(&chunk)
+                    && self.mesh_budget.reserved_bytes(chunk).is_none()
+                    && self
+                        .chunk_labels
+                        .core_mask(chunk)
+                        .intersection(visible)
+                        .is_empty()
+            })
+            .collect();
+        if hidden.is_empty() {
+            return false;
+        }
+        for chunk in hidden {
+            self.mesh_budget.remove(chunk);
+            self.chunk_built_mask.remove(&chunk);
+            let generation = self
+                .mesh_generations
+                .get(&chunk)
+                .copied()
+                .unwrap_or(self.mesh_pass_generation)
+                .saturating_add(1);
+            self.mesh_generations.insert(chunk, generation);
+            let tag = MeshJobTag {
+                document_epoch: self.epoch,
+                revision,
+                chunk_generation: generation,
+                edit_generation: self.preview_generation,
+                chunk,
+            };
+            self.queue_mesh_chunk(tag, Vec::new(), MeshUpdatePriority::Background);
+        }
+        true
     }
 
     fn accept_recovery_mesh(&mut self, tagged: TaggedChunkMesh) {
@@ -2634,6 +2879,9 @@ impl EngineState {
         self.progressive_live_jobs.clear();
         self.pending_live_mesh_chunks
             .retain(|(tag, _)| !failed_chunks.contains(&tag.chunk));
+        for chunk in &failed_chunks {
+            self.pending_live_chunks.remove(chunk);
+        }
         for chunk in self.mesh_recovery_chunks.drain() {
             self.mesh_budget.release_reservation(chunk);
         }
@@ -2690,6 +2938,17 @@ impl EngineState {
         }
     }
 
+    fn clear_pending_mesh_chunks(&mut self) {
+        self.pending_live_mesh_chunks.clear();
+        self.pending_background_mesh_chunks.clear();
+        self.pending_live_chunks.clear();
+        self.pending_background_chunks.clear();
+    }
+
+    fn pending_mesh_chunk_count(&self) -> usize {
+        self.pending_live_mesh_chunks.len() + self.pending_background_mesh_chunks.len()
+    }
+
     fn enqueue_pending_mesh_chunk(
         &mut self,
         tag: MeshJobTag,
@@ -2698,39 +2957,39 @@ impl EngineState {
     ) {
         match priority {
             MeshUpdatePriority::Live => {
-                let newer_is_queued = self.pending_live_mesh_chunks.iter().any(|(queued, _)| {
-                    queued.document_epoch == tag.document_epoch
-                        && queued.revision == tag.revision
-                        && queued.chunk == tag.chunk
-                        && queued.chunk_generation >= tag.chunk_generation
-                });
-                if newer_is_queued {
-                    return;
+                if let Some(&existing_gen) = self.pending_live_chunks.get(&tag.chunk) {
+                    if existing_gen >= tag.chunk_generation {
+                        return;
+                    }
+                    self.pending_live_mesh_chunks.retain(|(queued, _)| {
+                        queued.document_epoch != tag.document_epoch
+                            || queued.revision != tag.revision
+                            || queued.chunk != tag.chunk
+                            || queued.chunk_generation > tag.chunk_generation
+                    });
                 }
-                self.pending_live_mesh_chunks.retain(|(queued, _)| {
-                    queued.document_epoch != tag.document_epoch
-                        || queued.revision != tag.revision
-                        || queued.chunk != tag.chunk
-                        || queued.chunk_generation > tag.chunk_generation
-                });
-                self.pending_background_mesh_chunks.retain(|(queued, _)| {
-                    queued.document_epoch != tag.document_epoch
-                        || queued.revision != tag.revision
-                        || queued.chunk != tag.chunk
-                        || queued.chunk_generation > tag.chunk_generation
-                });
+                if self.pending_background_chunks.remove(&tag.chunk) {
+                    self.pending_background_mesh_chunks.retain(|(queued, _)| {
+                        queued.document_epoch != tag.document_epoch
+                            || queued.revision != tag.revision
+                            || queued.chunk != tag.chunk
+                            || queued.chunk_generation > tag.chunk_generation
+                    });
+                }
+                self.pending_live_chunks
+                    .insert(tag.chunk, tag.chunk_generation);
                 self.pending_live_mesh_chunks.push_back((tag, quads));
             }
             MeshUpdatePriority::Background => {
-                if self.pending_live_mesh_chunks.iter().any(|(queued, _)| {
-                    queued.document_epoch == tag.document_epoch
-                        && queued.revision == tag.revision
-                        && queued.chunk == tag.chunk
-                        && queued.chunk_generation >= tag.chunk_generation
-                }) {
+                if self
+                    .pending_live_chunks
+                    .get(&tag.chunk)
+                    .is_some_and(|&existing_gen| existing_gen >= tag.chunk_generation)
+                {
                     return;
                 }
-                self.pending_background_mesh_chunks.push_back((tag, quads))
+                self.pending_background_chunks.insert(tag.chunk);
+                self.pending_background_mesh_chunks.push_back((tag, quads));
             }
         }
     }
@@ -2740,42 +2999,54 @@ impl EngineState {
     }
 
     fn flush_pending_mesh_chunk(&mut self) {
-        if self.event_tx.len() >= MESH_EVENT_BACKLOG_LIMIT {
-            return;
-        }
-        let (priority, pending) = if let Some(pending) = self.pending_live_mesh_chunks.pop_front() {
-            (MeshUpdatePriority::Live, pending)
-        } else if let Some(pending) = self.pending_background_mesh_chunks.pop_front() {
-            (MeshUpdatePriority::Background, pending)
-        } else {
-            return;
-        };
-        let (tag, quads) = pending;
-        match self.event_tx.try_send(EngineEvent::MeshChunk {
-            tag,
-            quads,
-            priority,
-        }) {
-            Ok(()) => {
-                self.repaint.request_repaint();
-                if priority == MeshUpdatePriority::Live {
-                    self.maybe_finish_mesh_recovery();
-                }
-            }
-            Err(TrySendError::Full(EngineEvent::MeshChunk {
+        while self.event_tx.len() < MESH_EVENT_BACKLOG_LIMIT {
+            let (priority, pending) =
+                if let Some(pending) = self.pending_live_mesh_chunks.pop_front() {
+                    if self.pending_live_chunks.get(&pending.0.chunk)
+                        == Some(&pending.0.chunk_generation)
+                    {
+                        self.pending_live_chunks.remove(&pending.0.chunk);
+                    }
+                    (MeshUpdatePriority::Live, pending)
+                } else if let Some(pending) = self.pending_background_mesh_chunks.pop_front() {
+                    self.pending_background_chunks.remove(&pending.0.chunk);
+                    (MeshUpdatePriority::Background, pending)
+                } else {
+                    break;
+                };
+            let (tag, quads) = pending;
+            match self.event_tx.try_send(EngineEvent::MeshChunk {
                 tag,
                 quads,
                 priority,
-            })) => match priority {
-                MeshUpdatePriority::Live => {
-                    self.pending_live_mesh_chunks.push_front((tag, quads));
+            }) {
+                Ok(()) => {
+                    self.repaint.request_repaint();
+                    if priority == MeshUpdatePriority::Live {
+                        self.maybe_finish_mesh_recovery();
+                    }
                 }
-                MeshUpdatePriority::Background => {
-                    self.pending_background_mesh_chunks.push_front((tag, quads));
+                Err(TrySendError::Full(EngineEvent::MeshChunk {
+                    tag,
+                    quads,
+                    priority,
+                })) => {
+                    match priority {
+                        MeshUpdatePriority::Live => {
+                            self.pending_live_chunks
+                                .insert(tag.chunk, tag.chunk_generation);
+                            self.pending_live_mesh_chunks.push_front((tag, quads));
+                        }
+                        MeshUpdatePriority::Background => {
+                            self.pending_background_chunks.insert(tag.chunk);
+                            self.pending_background_mesh_chunks.push_front((tag, quads));
+                        }
+                    }
+                    break;
                 }
-            },
-            Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(_)) => unreachable!("only mesh chunks are queued here"),
+                Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Full(_)) => unreachable!("only mesh chunks are queued here"),
+            }
         }
     }
 

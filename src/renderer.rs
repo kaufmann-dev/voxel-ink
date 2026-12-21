@@ -5,6 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -14,7 +15,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     brush::{Ray, SegmentSweep, segment_surface_hit_with_occupancy},
-    labels::BINARY_MATERIAL_LINEAR,
+    labels::{BINARY_MATERIAL_LINEAR, LabelMask},
     mesh::{
         CHUNK_SIZE, ChunkCoord, CompactQuad, MeshJobTag, MeshUpdatePriority, PackedLeakDistance,
         pack_leak_distances,
@@ -92,6 +93,13 @@ fn expand_vertex(
     label: u32,
     corner_leak_distances: vec4<f32>,
 ) -> VertexOutput {
+    let palette_entry = label_palette.colors[label & 255u];
+    if (palette_entry.a <= 0.0) {
+        var hidden: VertexOutput;
+        hidden.clip_position = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return hidden;
+    }
+
     let u_length = f32((packed & 31u) + 1u);
     let v_length = f32(((packed >> 5u) & 31u) + 1u);
     let axis = (packed >> 10u) & 3u;
@@ -151,7 +159,7 @@ fn expand_vertex(
     output.index_position = index_position;
     output.face_axis = axis;
     output.leak_distance = corner_leak_distances[corner];
-    output.label_color = label_palette.colors[label & 255u].rgb;
+    output.label_color = palette_entry.rgb;
     return output;
 }
 
@@ -473,8 +481,11 @@ fn depth_reset_fragment() -> @location(0) vec4<f32> {
 }
 "#;
 
-const MAX_GPU_UPDATES_PER_FRAME: usize = 4;
-const MAX_LEAK_DISTANCE_CHUNKS_PER_FRAME: usize = 2;
+const MAX_GPU_UPDATES_PER_FRAME: usize = 1024;
+const MAX_GPU_NONEMPTY_CHUNKS_PER_FRAME: usize = 128;
+const MAX_GPU_UPLOAD_BYTES_PER_FRAME: u64 = 8 * 1024 * 1024;
+const MAX_LEAK_DISTANCE_CHUNKS_PER_FRAME: usize = 32;
+const MAX_LEAK_PREP_TIME_PER_FRAME: Duration = Duration::from_millis(4);
 const LEAK_COMPUTE_WORKGROUP_SIZE: u32 = 64;
 const LEAK_COMPUTE_STORAGE_BINDINGS: u32 = 3;
 const LEAK_COMPUTE_BINDINGS: u32 = 4;
@@ -975,8 +986,11 @@ struct SceneState {
     leak_light: bool,
     leak_half_distance: f32,
     label_palette: [[f32; 4]; 256],
+    visible_labels: LabelMask,
     aspect: f32,
     updates: VecDeque<SceneUpdate>,
+    queued_chunks_since_barrier: HashSet<ChunkCoord>,
+    has_background_after_barrier: bool,
 }
 
 struct SceneReset {
@@ -1016,8 +1030,11 @@ impl Default for SceneState {
             leak_light: false,
             leak_half_distance: 1.0,
             label_palette: [BINARY_MATERIAL_LINEAR; 256],
+            visible_labels: LabelMask::ALL_NONZERO,
             aspect: 1.0,
             updates: VecDeque::new(),
+            queued_chunks_since_barrier: HashSet::new(),
+            has_background_after_barrier: false,
         }
     }
 }
@@ -1083,6 +1100,8 @@ impl SceneBridge {
         self.leak_distance_ready.store(false, Ordering::Release);
         self.leak_distance_available.store(false, Ordering::Release);
         state.updates.clear();
+        state.queued_chunks_since_barrier.clear();
+        state.has_background_after_barrier = false;
         state.updates.push_back(SceneUpdate::Reset {
             epoch,
             revision,
@@ -1102,6 +1121,8 @@ impl SceneBridge {
         state.revision = revision;
         self.leak_distance_ready.store(false, Ordering::Release);
         remove_queued_highlight_updates(&mut state.updates);
+        state.queued_chunks_since_barrier.clear();
+        state.has_background_after_barrier = false;
         state
             .updates
             .push_back(SceneUpdate::Invalidate { revision });
@@ -1117,8 +1138,16 @@ impl SceneBridge {
     ) {
         let mut state = self.state.lock().expect("3D scene state poisoned");
         if state.epoch == tag.document_epoch && state.revision == tag.revision {
+            let SceneState {
+                updates,
+                queued_chunks_since_barrier,
+                has_background_after_barrier,
+                ..
+            } = &mut *state;
             queue_chunk_update(
-                &mut state.updates,
+                updates,
+                queued_chunks_since_barrier,
+                has_background_after_barrier,
                 SceneUpdate::Chunk {
                     tag,
                     quads,
@@ -1281,6 +1310,16 @@ impl SceneBridge {
             return;
         }
         state.label_palette = palette;
+        drop(state);
+        self.request_repaint();
+    }
+
+    pub fn set_visible_labels(&self, visible_labels: LabelMask) {
+        let mut state = self.state.lock().expect("3D scene state poisoned");
+        if state.visible_labels == visible_labels {
+            return;
+        }
+        state.visible_labels = visible_labels;
         drop(state);
         self.request_repaint();
     }
@@ -1754,10 +1793,24 @@ fn queue_latest_highlight_update(updates: &mut VecDeque<SceneUpdate>, update: Sc
 
 fn queue_chunk_update(
     updates: &mut VecDeque<SceneUpdate>,
+    queued_chunks_since_barrier: &mut HashSet<ChunkCoord>,
+    has_background_after_barrier: &mut bool,
     update: SceneUpdate,
     priority: MeshUpdatePriority,
 ) {
+    let incoming_tag = match &update {
+        SceneUpdate::Chunk { tag, .. } => *tag,
+        _ => unreachable!("only mesh chunks use the prioritized update queue"),
+    };
     if priority == MeshUpdatePriority::Background {
+        queued_chunks_since_barrier.insert(incoming_tag.chunk);
+        *has_background_after_barrier = true;
+        updates.push_back(update);
+        return;
+    }
+
+    let duplicate = !queued_chunks_since_barrier.insert(incoming_tag.chunk);
+    if !duplicate && !*has_background_after_barrier {
         updates.push_back(update);
         return;
     }
@@ -1771,39 +1824,47 @@ fn queue_chunk_update(
             )
         })
         .map_or(0, |index| index + 1);
-    let incoming_tag = match &update {
-        SceneUpdate::Chunk { tag, .. } => *tag,
-        _ => unreachable!("only mesh chunks use the prioritized update queue"),
-    };
 
-    for index in (barrier_end..updates.len()).rev() {
-        let remove = matches!(
-            &updates[index],
-            SceneUpdate::Chunk { tag, .. }
-                if tag.chunk == incoming_tag.chunk
-                    && tag.chunk_generation <= incoming_tag.chunk_generation
-        );
-        if remove {
-            let _ = updates.remove(index);
+    if duplicate {
+        for index in (barrier_end..updates.len()).rev() {
+            let remove = matches!(
+                &updates[index],
+                SceneUpdate::Chunk { tag, .. }
+                    if tag.chunk == incoming_tag.chunk
+                        && tag.chunk_generation <= incoming_tag.chunk_generation
+            );
+            if remove {
+                let _ = updates.remove(index);
+            }
         }
     }
 
-    let insertion_index = updates
-        .iter()
-        .enumerate()
-        .skip(barrier_end)
-        .find_map(|(index, queued)| {
-            matches!(
-                queued,
-                SceneUpdate::Chunk {
-                    priority: MeshUpdatePriority::Background,
-                    ..
-                }
-            )
-            .then_some(index)
-        })
-        .unwrap_or(updates.len());
-    updates.insert(insertion_index, update);
+    if !*has_background_after_barrier {
+        updates.push_back(update);
+        return;
+    }
+
+    let insertion_index =
+        updates
+            .iter()
+            .enumerate()
+            .skip(barrier_end)
+            .find_map(|(index, queued)| {
+                matches!(
+                    queued,
+                    SceneUpdate::Chunk {
+                        priority: MeshUpdatePriority::Background,
+                        ..
+                    }
+                )
+                .then_some(index)
+            });
+    if let Some(index) = insertion_index {
+        updates.insert(index, update);
+    } else {
+        *has_background_after_barrier = false;
+        updates.push_back(update);
+    }
 }
 
 fn recover_fly_if_inside(state: &mut SceneState) -> bool {
@@ -1980,6 +2041,7 @@ fn reset_document_navigation(state: &mut SceneState) {
     state.fly = None;
     state.leak_light = false;
     state.label_palette = [BINARY_MATERIAL_LINEAR; 256];
+    state.visible_labels = LabelMask::ALL_NONZERO;
 }
 
 pub struct VolumePaintCallback {
@@ -2023,12 +2085,47 @@ impl CallbackTrait for VolumePaintCallback {
         let renderer = resources
             .get_mut::<GpuVolumeRenderer>()
             .expect("renderer was inserted above");
-        let (updates, uniforms, label_palette, has_more_updates, has_pending_geometry_updates) = {
+        let (
+            updates,
+            uniforms,
+            label_palette,
+            visible_labels,
+            has_more_updates,
+            has_pending_geometry_updates,
+        ) = {
             let mut state = self.scene.state.lock().expect("3D scene state poisoned");
-            let updates: [Option<SceneUpdate>; MAX_GPU_UPDATES_PER_FRAME] =
-                std::array::from_fn(|_| state.updates.pop_front());
+            let mut updates =
+                Vec::with_capacity(state.updates.len().min(MAX_GPU_UPDATES_PER_FRAME));
+            let mut nonempty_chunks = 0_usize;
+            let mut upload_bytes = 0_u64;
+            while updates.len() < MAX_GPU_UPDATES_PER_FRAME {
+                let Some(next) = state.updates.front() else {
+                    break;
+                };
+                if let SceneUpdate::Chunk { quads, .. } = next
+                    && !quads.is_empty()
+                {
+                    let bytes = (quads.len() * size_of::<CompactQuad>()) as u64;
+                    if nonempty_chunks > 0
+                        && (nonempty_chunks >= MAX_GPU_NONEMPTY_CHUNKS_PER_FRAME
+                            || upload_bytes.saturating_add(bytes) > MAX_GPU_UPLOAD_BYTES_PER_FRAME)
+                    {
+                        break;
+                    }
+                    nonempty_chunks += 1;
+                    upload_bytes = upload_bytes.saturating_add(bytes);
+                }
+                if let Some(update) = state.updates.pop_front() {
+                    updates.push(update);
+                }
+            }
+            if state.updates.is_empty() {
+                state.queued_chunks_since_barrier.clear();
+                state.has_background_after_barrier = false;
+            }
             let uniforms = scene_uniforms(&state);
             let label_palette = state.label_palette;
+            let visible_labels = state.visible_labels;
             let has_pending_geometry_updates = state.updates.iter().any(|update| {
                 matches!(
                     update,
@@ -2042,13 +2139,15 @@ impl CallbackTrait for VolumePaintCallback {
                 updates,
                 uniforms,
                 label_palette,
+                visible_labels,
                 !state.updates.is_empty(),
                 has_pending_geometry_updates,
             )
         };
-        for update in updates.into_iter().flatten() {
+        for update in updates {
             renderer.apply_update(device, queue, update);
         }
+        renderer.set_visible_labels(visible_labels);
         let leak_preparation_pending =
             renderer.prepare_leak_distances(device, encoder, MAX_LEAK_DISTANCE_CHUNKS_PER_FRAME);
         if !has_pending_geometry_updates {
@@ -2105,17 +2204,21 @@ impl CallbackTrait for VolumePaintCallback {
         render_pass.set_pipeline(&renderer.depth_reset_pipeline);
         render_pass.draw(0..3, 0..1);
         render_pass.set_bind_group(0, &renderer.bind_group, &[]);
+        let mut bound_leak_pipeline: Option<bool> = None;
+        let leak_enabled = renderer.uniforms.leak_light != 0;
         for chunk in renderer.chunks.values() {
-            if !chunk.visible {
+            if !chunk.visible || !chunk.label_visible {
                 continue;
             }
-            if renderer.uniforms.leak_light != 0
-                && let Some(leak_distance) = &chunk.leak_distance
-            {
-                render_pass.set_pipeline(&renderer.leak_pipeline);
+            if leak_enabled && let Some(leak_distance) = &chunk.leak_distance {
+                if bound_leak_pipeline != Some(true) {
+                    render_pass.set_pipeline(&renderer.leak_pipeline);
+                    bound_leak_pipeline = Some(true);
+                }
                 render_pass.set_vertex_buffer(1, leak_distance.slice(..));
-            } else {
+            } else if bound_leak_pipeline != Some(false) {
                 render_pass.set_pipeline(&renderer.pipeline);
+                bound_leak_pipeline = Some(false);
             }
             render_pass.set_vertex_buffer(0, chunk.buffer.slice(..));
             render_pass.draw(0..6, 0..chunk.instances);
@@ -2138,8 +2241,10 @@ struct GpuChunk {
     leak_distance: Option<wgpu::Buffer>,
     pending_leak_distance: Option<wgpu::Buffer>,
     retained_quads: Option<Vec<CompactQuad>>,
+    quad_labels: LabelMask,
     instances: u32,
     visible: bool,
+    label_visible: bool,
     visibility_dirty: bool,
 }
 
@@ -2198,6 +2303,7 @@ struct GpuVolumeRenderer {
     uniforms: Uniforms,
     palette_buffer: wgpu::Buffer,
     label_palette: [[f32; 4]; 256],
+    visible_labels: LabelMask,
     bind_group: wgpu::BindGroup,
     leak_compute: Option<GpuLeakCompute>,
     chunks: HashMap<ChunkCoord, GpuChunk>,
@@ -2569,6 +2675,7 @@ impl GpuVolumeRenderer {
             uniforms,
             palette_buffer,
             label_palette,
+            visible_labels: LabelMask::ALL_NONZERO,
             bind_group,
             leak_compute,
             chunks: HashMap::new(),
@@ -2607,6 +2714,7 @@ impl GpuVolumeRenderer {
                 self.revision = revision;
                 self.dimensions = dimensions;
                 self.affine = affine;
+                self.visible_labels = LabelMask::ALL_NONZERO;
                 self.leak_distance_stale = false;
                 self.clear_leak_distance_field();
             }
@@ -2636,6 +2744,11 @@ impl GpuVolumeRenderer {
                     return;
                 }
                 let instances = quads.len() as u32;
+                let mut quad_labels = LabelMask::EMPTY;
+                for quad in &quads {
+                    quad_labels.insert(quad.label());
+                }
+                let label_visible = quad_labels.intersects(self.visible_labels);
                 let contents = bytemuck::cast_slice(&quads);
                 let padded_bytes = (contents.len() as u64).div_ceil(16) * 16;
                 if let Some(chunk) = self.chunks.get_mut(&tag.chunk)
@@ -2645,12 +2758,16 @@ impl GpuVolumeRenderer {
                     chunk.leak_distance = None;
                     chunk.pending_leak_distance = None;
                     chunk.retained_quads = self.leak_compute.is_none().then_some(quads);
+                    chunk.quad_labels = quad_labels;
+                    chunk.label_visible = label_visible;
                     chunk.instances = instances;
-                    if self.leak_distance_field.is_some() {
-                        self.enqueue_leak_distance(tag.chunk);
-                    }
-                    if self.pending_leak_distance_field.is_some() {
-                        self.enqueue_pending_leak_distance(tag.chunk);
+                    if label_visible {
+                        if self.leak_distance_field.is_some() {
+                            self.enqueue_leak_distance(tag.chunk);
+                        }
+                        if self.pending_leak_distance_field.is_some() {
+                            self.enqueue_pending_leak_distance(tag.chunk);
+                        }
                     }
                     return;
                 }
@@ -2679,19 +2796,23 @@ impl GpuVolumeRenderer {
                         leak_distance: None,
                         pending_leak_distance: None,
                         retained_quads,
+                        quad_labels,
                         instances,
                         visible,
+                        label_visible,
                         visibility_dirty,
                     },
                 );
-                if self.leak_distance_field.is_some() {
-                    if let Some(chunk) = self.chunks.get_mut(&tag.chunk) {
-                        chunk.leak_distance = None;
+                if label_visible {
+                    if self.leak_distance_field.is_some() {
+                        if let Some(chunk) = self.chunks.get_mut(&tag.chunk) {
+                            chunk.leak_distance = None;
+                        }
+                        self.enqueue_leak_distance(tag.chunk);
                     }
-                    self.enqueue_leak_distance(tag.chunk);
-                }
-                if self.pending_leak_distance_field.is_some() {
-                    self.enqueue_pending_leak_distance(tag.chunk);
+                    if self.pending_leak_distance_field.is_some() {
+                        self.enqueue_pending_leak_distance(tag.chunk);
+                    }
                 }
             }
             SceneUpdate::LeakDistanceField {
@@ -2732,7 +2853,11 @@ impl GpuVolumeRenderer {
                 });
                 self.pending_leak_distance_chunks.clear();
                 self.pending_leak_distance_set.clear();
-                let chunks = self.chunks.keys().copied().collect::<Vec<_>>();
+                let chunks = self
+                    .chunks
+                    .iter()
+                    .filter_map(|(&coord, chunk)| chunk.label_visible.then_some(coord))
+                    .collect::<Vec<_>>();
                 for chunk in self.chunks.values_mut() {
                     chunk.pending_leak_distance = None;
                 }
@@ -2811,6 +2936,36 @@ impl GpuVolumeRenderer {
         }
     }
 
+    fn set_visible_labels(&mut self, visible_labels: LabelMask) {
+        if self.visible_labels == visible_labels {
+            return;
+        }
+        self.visible_labels = visible_labels;
+        let mut newly_visible_active = Vec::new();
+        let mut newly_visible_pending = Vec::new();
+        let has_active = self.leak_distance_field.is_some();
+        let has_pending = self.pending_leak_distance_field.is_some();
+        for (&coord, chunk) in &mut self.chunks {
+            let was_visible = chunk.label_visible;
+            let now_visible = chunk.quad_labels.intersects(visible_labels);
+            chunk.label_visible = now_visible;
+            if !was_visible && now_visible {
+                if has_active && chunk.leak_distance.is_none() {
+                    newly_visible_active.push(coord);
+                }
+                if has_pending && chunk.pending_leak_distance.is_none() {
+                    newly_visible_pending.push(coord);
+                }
+            }
+        }
+        for coord in newly_visible_active {
+            self.enqueue_leak_distance(coord);
+        }
+        for coord in newly_visible_pending {
+            self.enqueue_pending_leak_distance(coord);
+        }
+    }
+
     fn leak_distance_scale(&self) -> f32 {
         self.leak_distance_field
             .as_ref()
@@ -2829,7 +2984,7 @@ impl GpuVolumeRenderer {
             && self
                 .chunks
                 .values()
-                .all(|chunk| chunk.leak_distance.is_some())
+                .all(|chunk| !chunk.label_visible || chunk.leak_distance.is_some())
     }
 
     fn leak_distance_available(&self) -> bool {
@@ -2837,7 +2992,7 @@ impl GpuVolumeRenderer {
             && self
                 .chunks
                 .values()
-                .any(|chunk| chunk.leak_distance.is_some())
+                .any(|chunk| chunk.label_visible && chunk.leak_distance.is_some())
     }
 
     fn activate_pending_leak_distances(&mut self) {
@@ -2846,7 +3001,7 @@ impl GpuVolumeRenderer {
             || self
                 .chunks
                 .values()
-                .any(|chunk| chunk.pending_leak_distance.is_none())
+                .any(|chunk| chunk.label_visible && chunk.pending_leak_distance.is_none())
         {
             return;
         }
@@ -2855,7 +3010,12 @@ impl GpuVolumeRenderer {
         self.leak_distance_pending.clear();
         self.leak_distance_pending_set.clear();
         for chunk in self.chunks.values_mut() {
-            chunk.leak_distance = chunk.pending_leak_distance.take();
+            if chunk.label_visible {
+                chunk.leak_distance = chunk.pending_leak_distance.take();
+            } else {
+                chunk.leak_distance = None;
+                chunk.pending_leak_distance = None;
+            }
         }
     }
 
@@ -2874,12 +3034,20 @@ impl GpuVolumeRenderer {
         }
         let mut failed = false;
         let mut prepared_count = 0;
-        while prepared_count < maximum_chunks {
+        let started = Instant::now();
+        while prepared_count < maximum_chunks
+            && (prepared_count == 0 || started.elapsed() < MAX_LEAK_PREP_TIME_PER_FRAME)
+        {
             let coordinate = loop {
                 let Some(coordinate) = self.leak_distance_pending.pop_front() else {
                     break None;
                 };
-                if self.leak_distance_pending_set.remove(&coordinate) {
+                if self.leak_distance_pending_set.remove(&coordinate)
+                    && self
+                        .chunks
+                        .get(&coordinate)
+                        .is_some_and(|chunk| chunk.label_visible)
+                {
                     break Some(coordinate);
                 }
             };
@@ -2931,12 +3099,19 @@ impl GpuVolumeRenderer {
             self.clear_leak_distance_field();
             return false;
         }
-        while prepared_count < maximum_chunks {
+        while prepared_count < maximum_chunks
+            && (prepared_count == 0 || started.elapsed() < MAX_LEAK_PREP_TIME_PER_FRAME)
+        {
             let coordinate = loop {
                 let Some(coordinate) = self.pending_leak_distance_chunks.pop_front() else {
                     break None;
                 };
-                if self.pending_leak_distance_set.remove(&coordinate) {
+                if self.pending_leak_distance_set.remove(&coordinate)
+                    && self
+                        .chunks
+                        .get(&coordinate)
+                        .is_some_and(|chunk| chunk.label_visible)
+                {
                     break Some(coordinate);
                 }
             };
@@ -3050,27 +3225,33 @@ fn copy_leak_distance_halo(
         })?;
     let mut halo = Vec::new();
     halo.try_reserve_exact(halo_len).ok()?;
+    halo.resize(halo_len, 0);
     let width = dimensions[0] as usize;
     let height = dimensions[1] as usize;
+    let plane = width * height;
+    let halo_width = halo_dimensions[0] as usize;
+    let halo_plane = halo_width * halo_dimensions[1] as usize;
+    let src_x0 = origin[0].saturating_sub(1) as usize;
+    let src_x1 = (origin[0] as usize + extent[0] as usize + 1).min(width);
+    let copy_len = src_x1 - src_x0;
+    let dst_x0 = usize::from(origin[0] == 0);
+
     for local_z in 0..halo_dimensions[2] {
         let global_z = i64::from(origin[2]) + i64::from(local_z) - 1;
+        if !(0..i64::from(dimensions[2])).contains(&global_z) {
+            continue;
+        }
+        let z_base = usize::try_from(global_z).ok()? * plane;
+        let halo_z_base = local_z as usize * halo_plane;
         for local_y in 0..halo_dimensions[1] {
             let global_y = i64::from(origin[1]) + i64::from(local_y) - 1;
-            for local_x in 0..halo_dimensions[0] {
-                let global_x = i64::from(origin[0]) + i64::from(local_x) - 1;
-                if !(0..i64::from(dimensions[0])).contains(&global_x)
-                    || !(0..i64::from(dimensions[1])).contains(&global_y)
-                    || !(0..i64::from(dimensions[2])).contains(&global_z)
-                {
-                    // Space beyond the stored volume is the exterior source.
-                    halo.push(0);
-                    continue;
-                }
-                let x = usize::try_from(global_x).ok()?;
-                let y = usize::try_from(global_y).ok()?;
-                let z = usize::try_from(global_z).ok()?;
-                halo.push(field_steps[x + width * (y + height * z)]);
+            if !(0..i64::from(dimensions[1])).contains(&global_y) {
+                continue;
             }
+            let src_start = z_base + usize::try_from(global_y).ok()? * width + src_x0;
+            let dst_start = halo_z_base + local_y as usize * halo_width + dst_x0;
+            halo[dst_start..dst_start + copy_len]
+                .copy_from_slice(&field_steps[src_start..src_start + copy_len]);
         }
     }
     Some((origin, halo_dimensions, halo))
@@ -7396,6 +7577,101 @@ mod tests {
         assert!(
             right[2] > right[0] + 50,
             "label 2 should render predominantly blue, got {right:?}"
+        );
+        drop(pixels);
+        output.unmap();
+
+        // Hide label 2 via palette alpha = 0.0 and GPU visible_labels without re-uploading chunks.
+        renderer.set_visible_labels(LabelMask::single(1));
+        assert!(renderer.chunks[&ChunkCoord::new(0, 0, 0)].label_visible);
+        palette[2][3] = 0.0;
+        queue.write_buffer(&renderer.palette_buffer, 0, bytemuck::cast_slice(&palette));
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("multilabel hide pass encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("multilabel hide pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: Some(&resolve_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&renderer.pipeline);
+            pass.set_bind_group(0, &renderer.bind_group, &[]);
+            for chunk in renderer.chunks.values() {
+                if !chunk.label_visible {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, chunk.buffer.slice(..));
+                pass.draw(0..6, 0..chunk.instances);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            resolve.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let slice = output.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .expect("multilabel hide render must complete");
+        receiver.recv().unwrap().unwrap();
+        let pixels = slice.get_mapped_range();
+        let left_after = [
+            pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH / 4) * 4 + 2) as usize],
+            pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH / 4) * 4 + 1) as usize],
+            pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH / 4) * 4) as usize],
+        ];
+        let right_after = [
+            pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH * 3 / 4) * 4 + 2) as usize],
+            pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH * 3 / 4) * 4 + 1) as usize],
+            pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH * 3 / 4) * 4) as usize],
+        ];
+        assert!(
+            left_after[0] > left_after[2] + 50,
+            "visible label 1 must remain red, got {left_after:?}"
+        );
+        assert_eq!(
+            right_after,
+            [0, 0, 0],
+            "hidden label 2 must be culled immediately by vertex shader alpha"
         );
     }
 }

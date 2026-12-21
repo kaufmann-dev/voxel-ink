@@ -176,6 +176,7 @@ impl ChunkInput {
         let halo_width = halo_dimensions[0] as usize;
         let halo_plane = halo_width * halo_dimensions[1] as usize;
         let all_visible = visible_labels == LabelMask::ALL_NONZERO;
+        let visible_lut = (!all_visible).then(|| visible_labels.to_visible_lut());
         let mut has_occupied_core = false;
 
         for local_z in 0..halo_dimensions[2] {
@@ -187,6 +188,7 @@ impl ChunkInput {
             let global_z = usize::try_from(global_z).map_err(|_| {
                 AppError::InvalidDimensions("negative z coordinate escaped halo clipping".into())
             })?;
+            let in_core_z = (origin[2]..origin[2] + extent[2]).contains(&(global_z as u32));
             for local_y in 0..halo_dimensions[1] {
                 let global_y = i64::from(origin[1]) + i64::from(local_y) - i64::from(HALO_WIDTH);
                 if !(0..i64::from(dimensions[1])).contains(&global_y) {
@@ -202,23 +204,18 @@ impl ChunkInput {
                     destination_x + halo_width * local_y as usize + halo_plane * local_z as usize;
                 let dest_slice = &mut copied[destination..destination + copied_row_width];
                 dest_slice.copy_from_slice(&occupancy[source..source + copied_row_width]);
-                if !all_visible {
-                    for cell in dest_slice.iter_mut() {
-                        if *cell != 0 && !visible_labels.contains(*cell) {
-                            *cell = 0;
-                        }
-                    }
+                if let Some(lut) = &visible_lut {
+                    mask_row_with_lut(dest_slice, lut);
                 }
                 if !has_occupied_core
+                    && in_core_z
                     && (origin[1]..origin[1] + extent[1]).contains(&(global_y as u32))
-                    && (origin[2]..origin[2] + extent[2]).contains(&(global_z as u32))
                 {
                     let core_start = HALO_WIDTH as usize
                         + halo_width * local_y as usize
                         + halo_plane * local_z as usize;
-                    has_occupied_core = copied[core_start..core_start + extent[0] as usize]
-                        .iter()
-                        .any(|&value| value != 0);
+                    has_occupied_core =
+                        row_has_nonzero(&copied[core_start..core_start + extent[0] as usize]);
                 }
             }
         }
@@ -973,8 +970,9 @@ fn mesh_axis(
             halo_strides,
         };
         let active_mask = &mut mask[..u_extent * v_extent];
-        fill_face_mask(input, layout, active_mask, shading_normal_cache);
-        emit_greedy_quads(input, layout, active_mask, quads, exposed_voxel_faces)?;
+        if fill_face_mask(input, layout, active_mask, shading_normal_cache) {
+            emit_greedy_quads(input, layout, active_mask, quads, exposed_voxel_faces)?;
+        }
     }
     Ok(())
 }
@@ -984,31 +982,54 @@ fn fill_face_mask(
     layout: PlaneLayout,
     mask: &mut [FaceCell],
     shading_normal_cache: &mut [u16; MAX_HALO_VOXELS],
-) {
+) -> bool {
     let normal_stride = layout.halo_strides[layout.normal_axis_index];
     let u_stride = layout.halo_strides[layout.u_axis];
     let v_stride = layout.halo_strides[layout.v_axis];
+    let mut positive_geo = [0.0; 3];
+    positive_geo[layout.normal_axis_index] = 1.0;
+    let mut negative_geo = [0.0; 3];
+    negative_geo[layout.normal_axis_index] = -1.0;
+    let positive_geo_encoded = encode_octahedral_normal(positive_geo)
+        .expect("geometric surface normals are finite and nonzero");
+    let negative_geo_encoded = encode_octahedral_normal(negative_geo)
+        .expect("geometric surface normals are finite and nonzero");
+    let plane_base = layout.plane * normal_stride;
+    let allow_positive = layout.plane > 0;
+    let allow_negative = layout.plane < layout.normal_extent;
+    let mut any_face = false;
+
     for v in 0..layout.v_extent {
+        let v_base =
+            plane_base + (v + HALO_WIDTH as usize) * v_stride + HALO_WIDTH as usize * u_stride;
+        let row_offset = v * layout.u_extent;
         for u in 0..layout.u_extent {
-            let negative_index = layout.plane * normal_stride
-                + (u + HALO_WIDTH as usize) * u_stride
-                + (v + HALO_WIDTH as usize) * v_stride;
+            let negative_index = v_base + u * u_stride;
             let label_negative = input.occupancy[negative_index];
             let label_positive = input.occupancy[negative_index + normal_stride];
             let occupied_negative = label_negative != 0;
             let occupied_positive = label_positive != 0;
-
-            let (direction, label) = match (occupied_negative, occupied_positive) {
-                // A neighboring chunk owns a face when the occupied voxel is
-                // in that chunk, even though it appears in this chunk's halo.
-                (true, false) if layout.plane > 0 => (1, label_negative),
-                (false, true) if layout.plane < layout.normal_extent => (-1, label_positive),
-                _ => (0, 0),
-            };
-            if direction == 0 {
-                mask[v * layout.u_extent + u] = FaceCell::EMPTY;
+            if occupied_negative == occupied_positive {
+                mask[row_offset + u] = FaceCell::EMPTY;
                 continue;
             }
+
+            let (direction, label) = if occupied_negative {
+                if allow_positive {
+                    (1_i8, label_negative)
+                } else {
+                    (0_i8, 0)
+                }
+            } else if allow_negative {
+                (-1_i8, label_positive)
+            } else {
+                (0_i8, 0)
+            };
+            if direction == 0 {
+                mask[row_offset + u] = FaceCell::EMPTY;
+                continue;
+            }
+            any_face = true;
             let positive = direction > 0;
             let corner_occlusion = unit_face_corner_occlusion(input, layout, u, v, positive);
             let occupied_index = if positive {
@@ -1016,24 +1037,38 @@ fn fill_face_mask(
             } else {
                 negative_index + normal_stride
             };
-            if shading_normal_cache[occupied_index] == UNCOMPUTED_SHADING_NORMAL {
-                shading_normal_cache[occupied_index] =
+            let mut cached_normal = shading_normal_cache[occupied_index];
+            if cached_normal == UNCOMPUTED_SHADING_NORMAL {
+                cached_normal =
                     occupancy_surface_normal(input, occupied_index, layout.halo_strides)
                         .and_then(encode_octahedral_normal)
                         .unwrap_or(NO_OCCUPANCY_GRADIENT);
+                shading_normal_cache[occupied_index] = cached_normal;
             }
-            let mut geometric = [0.0; 3];
-            geometric[layout.normal_axis_index] = if positive { 1.0 } else { -1.0 };
-            let cached_normal = shading_normal_cache[occupied_index];
-            let shading_normal = if cached_normal == NO_OCCUPANCY_GRADIENT
-                || dot(decode_octahedral_normal(cached_normal), geometric) <= 0.0
-            {
-                encode_octahedral_normal(geometric)
-                    .expect("geometric surface normals are finite and nonzero")
+            let shading_normal = if cached_normal == NO_OCCUPANCY_GRADIENT {
+                if positive {
+                    positive_geo_encoded
+                } else {
+                    negative_geo_encoded
+                }
             } else {
-                cached_normal
+                let decoded = decode_octahedral_normal(cached_normal);
+                let alignment = if positive {
+                    decoded[layout.normal_axis_index]
+                } else {
+                    -decoded[layout.normal_axis_index]
+                };
+                if alignment <= 0.0 {
+                    if positive {
+                        positive_geo_encoded
+                    } else {
+                        negative_geo_encoded
+                    }
+                } else {
+                    cached_normal
+                }
             };
-            mask[v * layout.u_extent + u] = FaceCell {
+            mask[row_offset + u] = FaceCell {
                 direction,
                 label,
                 corner_occlusion,
@@ -1041,6 +1076,7 @@ fn fill_face_mask(
             };
         }
     }
+    any_face
 }
 
 fn emit_greedy_quads(
@@ -1118,57 +1154,48 @@ fn occupancy_surface_normal(
     occupied_index: usize,
     halo_strides: [usize; 3],
 ) -> Option<[f32; 3]> {
-    let mut outward = [0.0; 3];
-    let center = occupied_index as isize;
-    for z in -1_isize..=1 {
-        for y in -1_isize..=1 {
-            for x in -1_isize..=1 {
-                if [x, y, z] == [0; 3] {
-                    continue;
-                }
-                let offsets = [x, y, z];
-                let neighbor = usize::try_from(
-                    center
-                        + x * halo_strides[0] as isize
-                        + y * halo_strides[1] as isize
-                        + z * halo_strides[2] as isize,
-                )
-                .expect("padded occupancy neighborhood stays nonnegative");
-                let occupied = if input.occupancy[neighbor] != 0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                for axis in 0..3 {
-                    let [first_tangent, second_tangent] = match axis {
-                        0 => [1, 2],
-                        1 => [2, 0],
-                        _ => [0, 1],
-                    };
-                    let smoothing_weight = (2 - offsets[first_tangent].unsigned_abs())
-                        * (2 - offsets[second_tangent].unsigned_abs());
-                    outward[axis] -= offsets[axis] as f32 * smoothing_weight as f32 * occupied;
-                }
-            }
-        }
-    }
+    let sy = halo_strides[1];
+    let sz = halo_strides[2];
+    let occ = input.occupancy.as_slice();
+    let read_plane = |base: usize| -> [i32; 9] {
+        let ym = base - sy;
+        let yp = base + sy;
+        [
+            i32::from(occ[ym - 1] != 0),
+            i32::from(occ[ym] != 0),
+            i32::from(occ[ym + 1] != 0),
+            i32::from(occ[base - 1] != 0),
+            i32::from(occ[base] != 0),
+            i32::from(occ[base + 1] != 0),
+            i32::from(occ[yp - 1] != 0),
+            i32::from(occ[yp] != 0),
+            i32::from(occ[yp + 1] != 0),
+        ]
+    };
+    let zm = read_plane(occupied_index - sz);
+    let z0 = read_plane(occupied_index);
+    let zp = read_plane(occupied_index + sz);
 
-    let magnitude = outward
-        .into_iter()
-        .map(|component| component * component)
-        .sum::<f32>()
-        .sqrt();
-    if magnitude <= f32::EPSILON {
+    let dx_plane = |p: &[i32; 9]| (p[0] - p[2]) + 2 * (p[3] - p[5]) + (p[6] - p[8]);
+    let ox = dx_plane(&zm) + 2 * dx_plane(&z0) + dx_plane(&zp);
+
+    let dy_plane = |p: &[i32; 9]| (p[0] - p[6]) + 2 * (p[1] - p[7]) + (p[2] - p[8]);
+    let oy = dy_plane(&zm) + 2 * dy_plane(&z0) + dy_plane(&zp);
+
+    let weight_sum =
+        |p: &[i32; 9]| (p[0] + p[2] + p[6] + p[8]) + 2 * (p[1] + p[3] + p[5] + p[7]) + 4 * p[4];
+    let oz = weight_sum(&zm) - weight_sum(&zp);
+
+    let squared_magnitude = ox * ox + oy * oy + oz * oz;
+    if squared_magnitude == 0 {
         return None;
     }
-    Some(outward.map(|component| component / magnitude))
-}
-
-fn dot(left: [f32; 3], right: [f32; 3]) -> f32 {
-    left.into_iter()
-        .zip(right)
-        .map(|(left, right)| left * right)
-        .sum()
+    let magnitude = (squared_magnitude as f32).sqrt();
+    Some([
+        ox as f32 / magnitude,
+        oy as f32 / magnitude,
+        oz as f32 / magnitude,
+    ])
 }
 
 fn unit_face_corner_occlusion(
@@ -1289,6 +1316,303 @@ fn try_push_quad(quads: &mut Vec<CompactQuad>, quad: CompactQuad) -> Result<()> 
     Ok(())
 }
 
+fn row_has_nonzero(row: &[u8]) -> bool {
+    let mut chunks = row.chunks_exact(8);
+    for chunk in &mut chunks {
+        if u64::from_ne_bytes(chunk.try_into().expect("8-byte slice")) != 0 {
+            return true;
+        }
+    }
+    chunks.remainder().iter().any(|&value| value != 0)
+}
+
+fn mask_row_with_lut(row: &mut [u8], lut: &[u8; 256]) {
+    let mut chunks = row.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let bytes: [u8; 8] = (*chunk).try_into().expect("8-byte slice");
+        if u64::from_ne_bytes(bytes) != 0 {
+            for cell in chunk.iter_mut() {
+                *cell = lut[usize::from(*cell)];
+            }
+        }
+    }
+    for cell in chunks.into_remainder() {
+        *cell = lut[usize::from(*cell)];
+    }
+}
+
+fn accumulate_row_labels(row: &[u8], mask: &mut LabelMask) {
+    let mut chunks = row.chunks_exact(8);
+    for chunk in &mut chunks {
+        if u64::from_ne_bytes(chunk.try_into().expect("8-byte slice")) != 0 {
+            for &value in chunk {
+                if value != 0 {
+                    mask.insert(value);
+                }
+            }
+        }
+    }
+    for &value in chunks.remainder() {
+        if value != 0 {
+            mask.insert(value);
+        }
+    }
+}
+
+/// Compact per-chunk bitmask index recording which labels exist in each chunk's
+/// core (`32³`) and one-voxel halo (`34³`).
+///
+/// Built in parallel on document open and updated incrementally only for edited
+/// chunks, allowing empty-chunk skipping and label-visibility invalidation in
+/// microseconds without re-scanning the entire voxel buffer.
+#[derive(Clone, Debug, Default)]
+pub struct ChunkLabelIndex {
+    grid: [u32; 3],
+    core_masks: Vec<LabelMask>,
+    halo_masks: Vec<LabelMask>,
+}
+
+impl ChunkLabelIndex {
+    #[must_use]
+    pub fn build(dimensions: [u32; 3], occupancy: &[u8]) -> Self {
+        if dimensions.contains(&0) {
+            return Self::default();
+        }
+        let grid = chunk_grid(dimensions);
+        let total_chunks = grid
+            .into_iter()
+            .try_fold(1_usize, |total, axis| total.checked_mul(axis as usize))
+            .unwrap_or(0);
+        let expected_voxels = dimensions
+            .into_iter()
+            .try_fold(1_usize, |total, axis| total.checked_mul(axis as usize))
+            .unwrap_or(0);
+        if total_chunks == 0 || occupancy.len() != expected_voxels {
+            return Self::default();
+        }
+        let gx = grid[0] as usize;
+        let gxy = gx * grid[1] as usize;
+        let pairs: Vec<(LabelMask, LabelMask)> = (0..total_chunks)
+            .into_par_iter()
+            .map(|linear| {
+                let cz = (linear / gxy) as u32;
+                let rem = linear % gxy;
+                let cy = (rem / gx) as u32;
+                let cx = (rem % gx) as u32;
+                scan_chunk_label_masks(dimensions, occupancy, ChunkCoord::new(cx, cy, cz))
+            })
+            .collect();
+        let mut core_masks = Vec::with_capacity(total_chunks);
+        let mut halo_masks = Vec::with_capacity(total_chunks);
+        for (core, halo) in pairs {
+            core_masks.push(core);
+            halo_masks.push(halo);
+        }
+        Self {
+            grid,
+            core_masks,
+            halo_masks,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.grid = [0; 3];
+        self.core_masks.clear();
+        self.halo_masks.clear();
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.core_masks.is_empty()
+    }
+
+    #[must_use]
+    pub const fn grid(&self) -> [u32; 3] {
+        self.grid
+    }
+
+    #[must_use]
+    pub fn core_mask(&self, coord: ChunkCoord) -> LabelMask {
+        self.linear(coord)
+            .and_then(|index| self.core_masks.get(index).copied())
+            .unwrap_or(LabelMask::EMPTY)
+    }
+
+    #[must_use]
+    pub fn halo_mask(&self, coord: ChunkCoord) -> LabelMask {
+        self.linear(coord)
+            .and_then(|index| self.halo_masks.get(index).copied())
+            .unwrap_or(LabelMask::EMPTY)
+    }
+
+    /// Recomputes `core_mask` and `halo_mask` for the supplied chunks.
+    pub fn update_chunks(
+        &mut self,
+        dimensions: [u32; 3],
+        occupancy: &[u8],
+        chunks: impl IntoIterator<Item = ChunkCoord>,
+    ) {
+        if self.grid != chunk_grid(dimensions) {
+            *self = Self::build(dimensions, occupancy);
+            return;
+        }
+        for coord in chunks {
+            if let Some(index) = self.linear(coord) {
+                let (core, halo) = scan_chunk_label_masks(dimensions, occupancy, coord);
+                self.core_masks[index] = core;
+                self.halo_masks[index] = halo;
+            }
+        }
+    }
+
+    /// Returns every chunk whose core or one-voxel halo contains any label in `changed`.
+    #[must_use]
+    pub fn chunks_intersecting_halo(&self, changed: LabelMask) -> Vec<ChunkCoord> {
+        if changed.is_empty() || self.halo_masks.is_empty() {
+            return Vec::new();
+        }
+        let gx = self.grid[0] as usize;
+        let gxy = gx * self.grid[1] as usize;
+        let mut result = Vec::new();
+        for (linear, &halo) in self.halo_masks.iter().enumerate() {
+            if halo.intersects(changed) {
+                let cz = (linear / gxy) as u32;
+                let rem = linear % gxy;
+                let cy = (rem / gx) as u32;
+                let cx = (rem % gx) as u32;
+                result.push(ChunkCoord::new(cx, cy, cz));
+            }
+        }
+        result
+    }
+
+    /// Returns whether any chunk core overlapping the linear voxel range
+    /// `[start_voxel, end_voxel)` contains a label in `mask`.
+    #[must_use]
+    pub fn voxel_range_intersects_core(
+        &self,
+        dimensions: [u32; 3],
+        start_voxel: usize,
+        end_voxel: usize,
+        mask: LabelMask,
+    ) -> bool {
+        if mask.is_empty() || start_voxel >= end_voxel || self.core_masks.is_empty() {
+            return false;
+        }
+        let width = dimensions[0] as usize;
+        let height = dimensions[1] as usize;
+        let plane = width * height;
+        if plane == 0 {
+            return false;
+        }
+        let last_voxel = end_voxel - 1;
+        let z0 = start_voxel / plane;
+        let z1 = last_voxel / plane;
+        let cz0 = (z0 / CHUNK_SIZE as usize).min(self.grid[2] as usize - 1);
+        let cz1 = (z1 / CHUNK_SIZE as usize).min(self.grid[2] as usize - 1);
+        let gx = self.grid[0] as usize;
+        let gy = self.grid[1] as usize;
+        let gxy = gx * gy;
+
+        let (cy0, cy1) = if z0 == z1 {
+            let y0 = (start_voxel % plane) / width;
+            let y1 = (last_voxel % plane) / width;
+            (
+                (y0 / CHUNK_SIZE as usize).min(gy - 1),
+                (y1 / CHUNK_SIZE as usize).min(gy - 1),
+            )
+        } else {
+            (0, gy - 1)
+        };
+        for cz in cz0..=cz1 {
+            let cz_base = cz * gxy;
+            for cy in cy0..=cy1 {
+                let row_base = cz_base + cy * gx;
+                for &core in &self.core_masks[row_base..row_base + gx] {
+                    if core.intersects(mask) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn linear(&self, coord: ChunkCoord) -> Option<usize> {
+        if coord.x >= self.grid[0] || coord.y >= self.grid[1] || coord.z >= self.grid[2] {
+            return None;
+        }
+        Some(
+            coord.x as usize
+                + self.grid[0] as usize
+                    * (coord.y as usize + self.grid[1] as usize * coord.z as usize),
+        )
+    }
+}
+
+fn scan_chunk_label_masks(
+    dimensions: [u32; 3],
+    occupancy: &[u8],
+    coord: ChunkCoord,
+) -> (LabelMask, LabelMask) {
+    let Some(origin) = coord.origin() else {
+        return (LabelMask::EMPTY, LabelMask::EMPTY);
+    };
+    let Some(extent) = coord.extent(dimensions) else {
+        return (LabelMask::EMPTY, LabelMask::EMPTY);
+    };
+    let width = dimensions[0] as usize;
+    let height = dimensions[1] as usize;
+    let plane = width * height;
+    let core_x0 = origin[0] as usize;
+    let core_x1 = core_x0 + extent[0] as usize;
+    let core_y0 = origin[1] as usize;
+    let core_y1 = core_y0 + extent[1] as usize;
+    let core_z0 = origin[2] as usize;
+    let core_z1 = core_z0 + extent[2] as usize;
+
+    let x0 = origin[0].saturating_sub(HALO_WIDTH) as usize;
+    let x1 = (core_x1 + HALO_WIDTH as usize).min(width);
+    let y0 = origin[1].saturating_sub(HALO_WIDTH) as usize;
+    let y1 = (core_y1 + HALO_WIDTH as usize).min(height);
+    let z0 = origin[2].saturating_sub(HALO_WIDTH) as usize;
+    let z1 = (core_z1 + HALO_WIDTH as usize).min(dimensions[2] as usize);
+
+    let mut core_mask = LabelMask::EMPTY;
+    let mut halo_only_mask = LabelMask::EMPTY;
+    for z in z0..z1 {
+        let z_base = z * plane;
+        let in_core_z = (core_z0..core_z1).contains(&z);
+        for y in y0..y1 {
+            let row_base = z_base + y * width;
+            if in_core_z && (core_y0..core_y1).contains(&y) {
+                if x0 < core_x0 {
+                    let v = occupancy[row_base + x0];
+                    if v != 0 {
+                        halo_only_mask.insert(v);
+                    }
+                }
+                accumulate_row_labels(
+                    &occupancy[row_base + core_x0..row_base + core_x1],
+                    &mut core_mask,
+                );
+                if core_x1 < x1 {
+                    let v = occupancy[row_base + core_x1];
+                    if v != 0 {
+                        halo_only_mask.insert(v);
+                    }
+                }
+            } else {
+                accumulate_row_labels(
+                    &occupancy[row_base + x0..row_base + x1],
+                    &mut halo_only_mask,
+                );
+            }
+        }
+    }
+    (core_mask, core_mask.union(halo_only_mask))
+}
+
 /// Returns every chunk whose core or one-voxel halo contains at least one
 /// voxel whose label belongs to `changed_labels`.
 #[must_use]
@@ -1313,6 +1637,7 @@ pub fn invalidated_chunks_for_label_mask(
     if occupancy.len() != plane.saturating_mul(dimensions[2] as usize) {
         return Vec::new();
     }
+    let changed_lut = changed_labels.to_bool_lut();
     (0..total_chunks)
         .into_par_iter()
         .filter_map(|linear| {
@@ -1333,10 +1658,19 @@ pub fn invalidated_chunks_for_label_mask(
             for z in z0..z1 {
                 let z_base = z * plane;
                 for y in y0..y1 {
-                    let row_start = z_base + y * width;
-                    if occupancy[row_start + x0..row_start + x1]
+                    let row = &occupancy[z_base + y * width + x0..z_base + y * width + x1];
+                    let mut chunks = row.chunks_exact(8);
+                    for chunk in &mut chunks {
+                        if u64::from_ne_bytes(chunk.try_into().expect("8-byte slice")) != 0
+                            && chunk.iter().any(|&v| changed_lut[usize::from(v)] != 0)
+                        {
+                            return Some(coord);
+                        }
+                    }
+                    if chunks
+                        .remainder()
                         .iter()
-                        .any(|&value| changed_labels.contains(value))
+                        .any(|&v| changed_lut[usize::from(v)] != 0)
                     {
                         return Some(coord);
                     }
@@ -1600,6 +1934,15 @@ impl MeshMemoryBudget {
     #[must_use]
     pub const fn remaining_bytes(&self) -> usize {
         self.cap - self.used
+    }
+
+    #[must_use]
+    pub fn contains(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk)
+    }
+
+    pub fn resident_chunks(&self) -> impl Iterator<Item = ChunkCoord> + '_ {
+        self.chunks.keys().copied()
     }
 
     /// Atomically updates the accounted resident bytes for one chunk.
@@ -2549,5 +2892,52 @@ mod tests {
         assert!(chunks.contains(&ChunkCoord::new(0, 0, 0)));
         assert!(chunks.contains(&ChunkCoord::new(1, 0, 0)));
         assert!(!chunks.contains(&ChunkCoord::new(2, 0, 0)));
+    }
+
+    #[test]
+    fn chunk_label_index_tracks_core_halo_and_incremental_updates() {
+        let dimensions = [96, 32, 32];
+        let mut occupancy = vec![0_u8; 96 * 32 * 32];
+        occupancy[32] = 5;
+        occupancy[80] = 3;
+        let mut index = ChunkLabelIndex::build(dimensions, &occupancy);
+        assert_eq!(index.core_mask(ChunkCoord::new(0, 0, 0)), LabelMask::EMPTY);
+        assert_eq!(
+            index.halo_mask(ChunkCoord::new(0, 0, 0)),
+            LabelMask::single(5)
+        );
+        assert_eq!(
+            index.core_mask(ChunkCoord::new(1, 0, 0)),
+            LabelMask::single(5)
+        );
+        assert_eq!(
+            index.core_mask(ChunkCoord::new(2, 0, 0)),
+            LabelMask::single(3)
+        );
+        assert_eq!(
+            index.chunks_intersecting_halo(LabelMask::single(5)),
+            vec![ChunkCoord::new(0, 0, 0), ChunkCoord::new(1, 0, 0)]
+        );
+        assert_eq!(
+            index.chunks_intersecting_halo(LabelMask::single(3)),
+            vec![ChunkCoord::new(2, 0, 0)]
+        );
+
+        // Mutate chunk (2,0,0) to label 7 and verify incremental update.
+        occupancy[80] = 7;
+        index.update_chunks(dimensions, &occupancy, [ChunkCoord::new(2, 0, 0)]);
+        assert_eq!(
+            index.core_mask(ChunkCoord::new(2, 0, 0)),
+            LabelMask::single(7)
+        );
+        assert!(
+            index
+                .chunks_intersecting_halo(LabelMask::single(3))
+                .is_empty()
+        );
+        assert_eq!(
+            index.chunks_intersecting_halo(LabelMask::single(7)),
+            vec![ChunkCoord::new(2, 0, 0)]
+        );
     }
 }

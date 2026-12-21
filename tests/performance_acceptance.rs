@@ -321,6 +321,116 @@ fn local_multilabel_nifti_round_trips_when_available() {
     assert!(!invalidated.is_empty());
     document.set_visible_labels(voxel_ink::LabelMask::ALL_NONZERO);
 
+    // Measure leak-distance computation on the real volume.
+    let leak_started = Instant::now();
+    let leak_field = document.leak_distance_field(&cancel).unwrap();
+    eprintln!(
+        "computed leak distance field in {:?} (degraded={}, scale={:.4})",
+        leak_started.elapsed(),
+        leak_field.degraded(),
+        leak_field.distance_scale()
+    );
+
+    // Measure end-to-end EngineHandle open, initial mesh, Solo, and Show-all switching latency.
+    let engine = EngineHandle::spawn(egui::Context::default());
+    let open_started = Instant::now();
+    engine.start_load(path.to_path_buf()).unwrap();
+    let replaced = wait_for_event(&engine, Duration::from_secs(30), |event| {
+        matches!(event, EngineEvent::DocumentReplaced { .. })
+    });
+    let EngineEvent::DocumentReplaced { epoch, summary, .. } = replaced else {
+        unreachable!()
+    };
+    eprintln!(
+        "engine load DocumentReplaced in {:?}",
+        open_started.elapsed()
+    );
+
+    // Drain initial non-empty mesh chunks until idle for 150ms.
+    let mesh_started = Instant::now();
+    let mut initial_chunks = 0_usize;
+    let mut initial_quads = 0_usize;
+    let mut last_mesh_at = Instant::now();
+    loop {
+        if let Some(event) = engine.try_event() {
+            if let EngineEvent::MeshChunk { tag, quads, .. } = event
+                && tag.document_epoch == epoch
+            {
+                initial_chunks += 1;
+                initial_quads += quads.len();
+                last_mesh_at = Instant::now();
+            }
+        } else if last_mesh_at.elapsed() >= Duration::from_millis(200) && initial_chunks > 0 {
+            break;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    eprintln!(
+        "initial 3D mesh complete in {:?}: {} chunks, {} quads ({:.1} MiB)",
+        mesh_started
+            .elapsed()
+            .saturating_sub(Duration::from_millis(200)),
+        initial_chunks,
+        initial_quads,
+        (initial_quads * std::mem::size_of::<voxel_ink::mesh::CompactQuad>()) as f64
+            / (1024.0 * 1024.0)
+    );
+
+    // Measure Solo and Show-all switches across labels.
+    let mut switch_cases: Vec<(String, voxel_ink::LabelMask)> = summary
+        .labels
+        .iter()
+        .map(|entry| {
+            (
+                format!("Solo {} (id {})", entry.name, entry.id),
+                voxel_ink::LabelMask::single(entry.id),
+            )
+        })
+        .collect();
+    switch_cases.push(("Show all".into(), voxel_ink::LabelMask::ALL_NONZERO));
+    switch_cases.push((
+        format!("Solo {} again", summary.labels[0].name),
+        voxel_ink::LabelMask::single(summary.labels[0].id),
+    ));
+    switch_cases.push(("Show all again".into(), voxel_ink::LabelMask::ALL_NONZERO));
+
+    for (name, mask) in switch_cases {
+        while engine.try_event().is_some() {}
+        let switch_started = Instant::now();
+        engine.send(EngineCommand::SetVisibleLabels(mask)).unwrap();
+        let invalidated = wait_for_event(&engine, Duration::from_secs(5), |event| {
+            matches!(
+                event,
+                EngineEvent::MeshInvalidated {
+                    epoch: event_epoch,
+                    ..
+                } if *event_epoch == epoch
+            )
+        });
+        let EngineEvent::MeshInvalidated { chunks, .. } = invalidated else {
+            unreachable!()
+        };
+        let summary_and_invalidate_elapsed = switch_started.elapsed();
+        let mut remaining: std::collections::HashSet<_> = chunks.iter().copied().collect();
+        while !remaining.is_empty() {
+            if let Some(event) = engine.try_event() {
+                if let EngineEvent::MeshChunk { tag, .. } = event
+                    && tag.document_epoch == epoch
+                {
+                    remaining.remove(&tag.chunk);
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        eprintln!(
+            "  switch [{name}]: invalidate={summary_and_invalidate_elapsed:?}, remeshed={} chunks, total={:?}",
+            chunks.len(),
+            switch_started.elapsed()
+        );
+    }
+
     // Save a copy and reload to confirm lossless round-trip of voxels, affine, and CaretExtension labels.
     let directory = tempdir().unwrap();
     let copy_path = directory.path().join("multilabel-roundtrip.nii.gz");
