@@ -2352,6 +2352,41 @@ fn multilabel_nifti_exposes_labels_visibility_protection_and_add_label_in_ui() {
 }
 
 #[test]
+fn enter_adds_the_typed_label_and_escape_closes_the_form() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("label-form.nii");
+    write_nifti_u8(&path, [5, 5, 5], &[0; 125]);
+    let mut harness = app_harness(Some(path));
+    wait_for_label(&mut harness, "5 × 5 × 5");
+
+    for (key, added) in [(egui::Key::Escape, false), (egui::Key::Enter, true)] {
+        harness.get_by_label("+ Add label").scroll_to_me();
+        harness.step();
+        harness.step();
+        harness.get_by_label("+ Add label").click_accesskit();
+        harness.step();
+        harness.step();
+        harness.get_by_role(Role::TextInput).focus();
+        harness.step();
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::Text("bone".into()));
+        harness.step();
+        harness.key_press(key);
+        harness.step();
+        wait_for_label(&mut harness, "+ Add label");
+        if added {
+            wait_for_label(&mut harness, "Select label 2: bone");
+        }
+        assert_eq!(
+            harness.query_by_label("Select label 2: bone").is_some(),
+            added
+        );
+    }
+}
+
+#[test]
 fn changed_source_surfaces_error_then_refuses_overwrite() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("changed.binvox");

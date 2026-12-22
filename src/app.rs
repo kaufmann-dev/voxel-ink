@@ -4481,12 +4481,13 @@ ui.add_space(4.0);
                         );
                         if response.has_focus() {
                             self.label_text_edit_focused = true;
-                            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                                submit = true;
-                            }
-                            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                                cancel = true;
-                            }
+                        }
+                        // Both keys take the focus away from the field before it is drawn.
+                        if response.lost_focus() {
+                            submit = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            cancel = ui.input_mut(|input| {
+                                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                            });
                         }
                     });
                     ui.add_space(4.0);
