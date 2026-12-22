@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::{
     fs::{self, File, Metadata},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -142,8 +144,17 @@ pub fn save_document(
             "Overwrite must target the current source; use Save as for another path".into(),
         ));
     }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".voxel-ink-save-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".voxel-ink-save-");
+    // The temporary file is private to its owner. A replaced file gets its own permissions back
+    // below, and a new one starts with the usual ones, which the umask restricts.
+    #[cfg(unix)]
+    let replaced = fs::metadata(&final_path).ok();
+    #[cfg(unix)]
+    if replaced.is_none() {
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder
         .tempfile_in(&canonical_parent)
         .map_err(|source| AppError::io(&canonical_parent, source))?;
     let mut output_hasher = Sha256::new();
@@ -207,6 +218,13 @@ pub fn save_document(
         verify_source_unchanged(document.source_identity(), cancel)?;
     }
     cancel.check()?;
+    #[cfg(unix)]
+    if let Some(replaced) = replaced {
+        temporary
+            .as_file()
+            .set_permissions(replaced.permissions())
+            .map_err(|source| AppError::io(&final_path, source))?;
+    }
     temporary
         .persist(&final_path)
         .map_err(|error| AppError::io(&final_path, error.error))?;

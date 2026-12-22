@@ -166,3 +166,24 @@ fn save_a_copy_does_not_mutate_document_identity_or_dirty_state() {
     assert_eq!(document.summary(), summary_before);
     assert!(document.summary().is_dirty());
 }
+
+#[cfg(unix)]
+#[test]
+fn saving_keeps_the_permissions_of_the_file_and_gives_new_files_the_usual_ones() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("source.binvox");
+    let copy = directory.path().join("copy.binvox");
+    fs::write(&source, b"source identity").unwrap();
+    let usual = mode(&source);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o664)).unwrap();
+    let document = document_for_source(&source, [2, 1, 1], vec![1, 0]);
+
+    for (path, save_mode) in [(&copy, SaveMode::Copy), (&source, SaveMode::Overwrite)] {
+        save_document(&document, path, save_mode, &CancellationToken::default()).unwrap();
+    }
+    assert_eq!(mode(&source), 0o664);
+    assert_eq!(mode(&copy), usual);
+}
