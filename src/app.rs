@@ -5429,7 +5429,12 @@ fn suggested_save_name(summary: &DocumentSummary, purpose: DialogPurpose) -> Str
         SourceVariant::Binvox { .. } => ".binvox",
         SourceVariant::Vox => ".vox",
     };
-    let stem = current.strip_suffix(suffix).unwrap_or(&current);
+    let stem = current
+        .len()
+        .checked_sub(suffix.len())
+        .and_then(|end| current.split_at_checked(end))
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case(suffix))
+        .map_or(current.as_str(), |(stem, _)| stem);
     format!("{stem}-copy{suffix}")
 }
 
@@ -6068,6 +6073,16 @@ mod tests {
         assert_eq!(
             suggested_save_name(&summary, DialogPurpose::SaveCopy),
             "face-copy.nii.gz"
+        );
+        assert_eq!(
+            suggested_save_name(
+                &DocumentSummary {
+                    source_path: PathBuf::from("FACE.NII.GZ"),
+                    ..summary
+                },
+                DialogPurpose::SaveCopy
+            ),
+            "FACE-copy.nii.gz"
         );
     }
 
