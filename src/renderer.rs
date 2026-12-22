@@ -3494,8 +3494,7 @@ fn scene_bounds(state: &SceneState) -> SceneBounds {
     let radius = corners
         .iter()
         .map(|corner| corner.distance(center))
-        .fold(1.0_f32, f32::max)
-        .max(0.5);
+        .fold(1.0e-6_f32, f32::max);
     SceneBounds {
         affine,
         corners,
@@ -3739,6 +3738,29 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn small_volumes_fill_the_view_like_large_ones() {
+        let projected_corner = |scale: f64| {
+            let mut state = SceneState {
+                dimensions: [40, 30, 20],
+                ..Default::default()
+            };
+            for axis in 0..3 {
+                state.affine[axis][axis] = scale;
+            }
+            let (view, projection, affine, ..) = scene_camera(&state);
+            (projection * view * affine).project_point3(Vec3::splat(-0.5))
+        };
+        let expected = projected_corner(1.0);
+        for scale in [0.001, 1000.0] {
+            let corner = projected_corner(scale);
+            assert!(
+                (corner - expected).truncate().length() < 1.0e-3,
+                "scale {scale}: {corner} instead of {expected}"
+            );
+        }
     }
 
     #[test]
