@@ -187,3 +187,26 @@ fn saving_keeps_the_permissions_of_the_file_and_gives_new_files_the_usual_ones()
     assert_eq!(mode(&source), 0o664);
     assert_eq!(mode(&copy), usual);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_listed_does_not_turn_a_finished_save_into_an_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempdir().unwrap();
+    let folder = directory.path().join("drop-box");
+    fs::create_dir(&folder).unwrap();
+    let source = folder.join("source.binvox");
+    fs::write(&source, b"source identity").unwrap();
+    let document = document_for_source(&source, [2, 1, 1], vec![1, 0]);
+
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+    let outcome = save_document(
+        &document,
+        &source,
+        SaveMode::Overwrite,
+        &CancellationToken::default(),
+    );
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(outcome.unwrap().identity, source_identity_for(&source));
+}

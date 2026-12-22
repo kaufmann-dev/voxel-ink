@@ -228,10 +228,11 @@ pub fn save_document(
     temporary
         .persist(&final_path)
         .map_err(|error| AppError::io(&final_path, error.error))?;
+    // The file is already in place, so a folder that cannot be synced must not fail the save.
     #[cfg(unix)]
-    File::open(&canonical_parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| AppError::io(&canonical_parent, source))?;
+    if let Err(error) = File::open(&canonical_parent).and_then(|directory| directory.sync_all()) {
+        tracing::warn!("could not sync {}: {error}", canonical_parent.display());
+    }
     let identity = SourceIdentity {
         canonical_path: final_path,
         size: output_metadata.len(),
