@@ -7,7 +7,7 @@ VoxelInk targets Windows (x64), macOS (Apple Silicon and Intel, macOS 11+), and 
 ## Code map
 
 - `src/app.rs`: egui application state, panes, shortcuts, async native file dialogs (`rfd::AsyncFileDialog` created on the UI thread), Orbit/Fly interaction, and edit previews.
-- `src/theme.rs` and `src/ui.rs`: design tokens, fonts, egui style, button palettes, and the shared widgets, icons, and dialogs. They follow the design of the sibling app `trislice` and carry the forced-colors mode.
+- `src/theme.rs` and `src/ui.rs`: design tokens, fonts, egui style, button palettes, and the shared widgets, icons, and dialogs. They follow the design of the sibling app `trislice`.
 - `src/renderer.rs`: WGPU resources, shaders, camera state, volume rendering, and affine-aware scene rays.
 - `src/engine.rs`: background commands/events, strokes, history coordination, and incremental remeshing.
 - `src/volume.rs`: document geometry, slices, voxel storage, undo/redo, and cavity filling.

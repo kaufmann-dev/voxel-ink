@@ -5,7 +5,6 @@ mod common;
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -19,6 +18,10 @@ use tempfile::tempdir;
 use voxel_ink::{VoxelInkApp, renderer::VoxelHighlightKind};
 
 use common::write_binvox;
+
+const FOCUS: egui::Color32 = egui::Color32::from_rgb(220, 226, 238);
+const CORONAL: egui::Color32 = egui::Color32::from_rgb(86, 196, 222);
+const SAGITTAL: egui::Color32 = egui::Color32::from_rgb(232, 124, 176);
 
 #[test]
 fn toolbar_exposes_names_disabled_state_focus_order_and_tool_state() {
@@ -105,7 +108,7 @@ fn toolbar_exposes_names_disabled_state_focus_order_and_tool_state() {
 }
 
 #[test]
-fn enabled_button_families_have_visible_hover_fill_and_stable_borders() {
+fn enabled_button_families_react_to_hover_and_keep_their_size() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("button-hover.binvox");
     write_binvox(&path, [5, 5, 5], &[0; 125]);
@@ -132,8 +135,9 @@ fn enabled_button_families_have_visible_hover_fill_and_stable_borders() {
         let hovered = painted_button_frame(&harness, label);
 
         assert_ne!(
-            idle.fill, hovered.fill,
-            "{label} should visibly change fill on hover"
+            (idle.fill, idle.stroke.color),
+            (hovered.fill, hovered.stroke.color),
+            "{label} should visibly react to hover"
         );
         assert_eq!(
             idle.stroke.width, hovered.stroke.width,
@@ -358,8 +362,7 @@ fn zoomed_focused_slice_outline_is_clipped_to_its_editor() {
     ) {
         match shape {
             egui::epaint::Shape::Rect(rect)
-                if rect.stroke.width == 2.0
-                    && rect.stroke.color == egui::Color32::from_rgb(255, 193, 49) =>
+                if rect.stroke.width == 2.0 && rect.stroke.color == FOCUS =>
             {
                 outlines.push((rect.rect, clip_rect));
             }
@@ -433,13 +436,13 @@ fn zoomed_focused_slice_outline_is_clipped_to_its_editor() {
             _ => None,
         })
         .expect("the slice interaction hint should have an opaque background");
-    let yellow = egui::Color32::from_rgb(255, 193, 49);
+    let marks = [FOCUS, CORONAL, SAGITTAL];
     let overlapping_slice_marks = painted_shapes
         .iter()
         .enumerate()
         .filter_map(|(index, shape)| match shape {
             egui::epaint::Shape::LineSegment { points, stroke }
-                if stroke.color == yellow
+                if marks.contains(&stroke.color)
                     && egui::Rect::from_two_pos(points[0], points[1])
                         .expand(stroke.width.max(0.5))
                         .intersects(hint_rect) =>
@@ -447,7 +450,7 @@ fn zoomed_focused_slice_outline_is_clipped_to_its_editor() {
                 Some(index)
             }
             egui::epaint::Shape::Rect(rect)
-                if rect.stroke.color == yellow && rect.rect.intersects(hint_rect) =>
+                if marks.contains(&rect.stroke.color) && rect.rect.intersects(hint_rect) =>
             {
                 Some(index)
             }
@@ -738,9 +741,10 @@ fn fly_selector_is_accessible_without_resizing_and_expand_stays_independent() {
     let selector_gap = fly.rect().left() - orbit.rect().right();
     let reset_gap = reset.rect().left() - fly.rect().right();
     let expand_gap = expand.rect().left() - reset.rect().right();
+    // Orbit and Fly are one switch whose frame reaches 2 pt past its segments.
     assert!(
-        (selector_gap - reset_gap).abs() < 0.1 && (selector_gap - expand_gap).abs() < 0.1,
-        "3D header button gaps differ: Orbit/Fly={selector_gap}, Fly/Reset={reset_gap}, Reset/Expand={expand_gap}"
+        (selector_gap - 2.0).abs() < 0.1 && (reset_gap - 2.0 - expand_gap).abs() < 0.1,
+        "uneven 3D header: Orbit/Fly={selector_gap}, Fly/Reset={reset_gap}, Reset/Expand={expand_gap}"
     );
     assert_eq!(orbit.accesskit_node().toggled(), Some(Toggled::True));
     assert_eq!(fly.accesskit_node().toggled(), Some(Toggled::False));
@@ -2290,77 +2294,6 @@ fn changed_source_surfaces_error_then_refuses_overwrite() {
     assert!(harness.query_by_label_contains("1 occupied").is_some());
 }
 
-#[test]
-fn forced_colors_and_reduced_motion_are_applied() {
-    const CHILD_MARKER: &str = "VOXEL_INK_KITTEST_STYLE_CHILD";
-    if std::env::var_os(CHILD_MARKER).is_some() {
-        struct ConfiguredStyleApp {
-            app: VoxelInkApp,
-            visuals: egui::Visuals,
-            animation_time: f32,
-        }
-
-        impl eframe::App for ConfiguredStyleApp {
-            fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-                self.app.ui(ui, frame);
-            }
-        }
-
-        let harness = Harness::builder()
-            .with_size([1_600.0, 900.0])
-            .with_max_steps(64)
-            .build_eframe(|creation_context| {
-                let app = VoxelInkApp::new(creation_context, None);
-                let configured = creation_context.egui_ctx.style_of(egui::Theme::Dark);
-                ConfiguredStyleApp {
-                    app,
-                    visuals: configured.visuals.clone(),
-                    animation_time: configured.animation_time,
-                }
-            });
-        let visuals = &harness.state().visuals;
-        assert_eq!(visuals.panel_fill, egui::Color32::BLACK);
-        assert_eq!(visuals.window_fill, egui::Color32::BLACK);
-        assert_eq!(visuals.override_text_color, Some(egui::Color32::WHITE));
-        assert_eq!(visuals.selection.bg_fill, egui::Color32::WHITE);
-        assert_eq!(visuals.widgets.inactive.bg_fill, egui::Color32::BLACK);
-        assert_eq!(visuals.widgets.hovered.bg_fill, egui::Color32::WHITE);
-        assert_eq!(visuals.window_corner_radius, egui::CornerRadius::ZERO);
-        assert_eq!(visuals.menu_corner_radius, egui::CornerRadius::ZERO);
-        assert_eq!(
-            visuals.widgets.noninteractive.corner_radius,
-            egui::CornerRadius::ZERO
-        );
-        assert_eq!(
-            visuals.widgets.inactive.corner_radius,
-            egui::CornerRadius::ZERO
-        );
-        assert_eq!(
-            visuals.widgets.hovered.corner_radius,
-            egui::CornerRadius::ZERO
-        );
-        assert_eq!(
-            visuals.widgets.active.corner_radius,
-            egui::CornerRadius::ZERO
-        );
-        assert_eq!(visuals.widgets.open.corner_radius, egui::CornerRadius::ZERO);
-        assert_eq!(harness.state().animation_time, 0.0);
-        assert!(contrast_ratio(egui::Color32::WHITE, egui::Color32::BLACK) >= 7.0);
-        return;
-    }
-
-    let status = Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("forced_colors_and_reduced_motion_are_applied")
-        .arg("--nocapture")
-        .env(CHILD_MARKER, "1")
-        .env("VOXEL_INK_FORCED_COLORS", "1")
-        .env("VOXEL_INK_REDUCED_MOTION", "1")
-        .status()
-        .unwrap();
-    assert!(status.success());
-}
-
 /// Saves what the app looks like, if pictures were asked for.
 fn picture(harness: &mut Harness<'_, VoxelInkApp>, name: &str) {
     if let Some(folder) = std::env::var_os("VOXEL_INK_PICTURES") {
@@ -2813,28 +2746,6 @@ fn assert_selected_view_button_text(
         "selected {visible_text} text does not use the text colour: {:?}",
         text.galley.job.sections
     );
-}
-
-fn contrast_ratio(foreground: egui::Color32, background: egui::Color32) -> f32 {
-    let foreground = relative_luminance(foreground);
-    let background = relative_luminance(background);
-    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
-}
-
-fn relative_luminance(color: egui::Color32) -> f32 {
-    let [red, green, blue, _] = color.to_array().map(|channel| f32::from(channel) / 255.0);
-    [red, green, blue]
-        .into_iter()
-        .zip([0.2126, 0.7152, 0.0722])
-        .map(|(channel, weight)| {
-            let linear = if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            };
-            linear * weight
-        })
-        .sum()
 }
 
 fn write_nifti_u8(path: &std::path::Path, dimensions: [u32; 3], occupancy: &[u8]) {

@@ -1,5 +1,4 @@
-//! Flat widgets and vector icons in `trislice`'s style. Buttons take a palette, which also carries
-//! the forced-colors mode.
+//! Flat widgets and vector icons in `trislice`'s style. Buttons take a palette.
 
 use egui::{
     Align, Color32, FontId, Frame, Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
@@ -20,6 +19,7 @@ pub enum Icon {
     Maximize,
     Restore,
     Close,
+    Cube3d,
 }
 
 /// Paints a crisp vector icon inside `rect`.
@@ -133,6 +133,18 @@ fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.22, 0.56), p(0.44, 0.56)], stroke);
             painter.line_segment([p(0.44, 0.56), p(0.44, 0.78)], stroke);
         }
+        Icon::Cube3d => {
+            let [top, bottom, center] = [p(0.50, 0.12), p(0.50, 0.88), p(0.50, 0.50)];
+            let [top_left, top_right] = [p(0.16, 0.31), p(0.84, 0.31)];
+            let [bottom_left, bottom_right] = [p(0.16, 0.69), p(0.84, 0.69)];
+            painter.add(Shape::closed_line(
+                vec![top, top_right, bottom_right, bottom, bottom_left, top_left],
+                stroke,
+            ));
+            painter.line_segment([top_left, center], stroke);
+            painter.line_segment([top_right, center], stroke);
+            painter.line_segment([center, bottom], stroke);
+        }
         Icon::Close => {
             painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
             painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
@@ -154,6 +166,8 @@ pub struct Button<'a> {
     height: f32,
     text_size: f32,
     shortcut: Option<&'a str>,
+    radius: f32,
+    glyph: f32,
 }
 
 impl<'a> Button<'a> {
@@ -169,14 +183,35 @@ impl<'a> Button<'a> {
             height: 28.0,
             text_size: 12.5,
             shortcut: None,
+            radius: theme::RADIUS,
+            glyph: 15.0,
         }
     }
 
     /// A square button that shows only its icon; `name` is what screen readers announce.
-    pub fn icon_only(icon: Icon, name: &'a str, forced_colors: bool) -> Self {
-        let mut button = Self::new(name, ButtonPalette::ghost(forced_colors)).icon(icon);
+    pub fn icon_only(icon: Icon, name: &'a str) -> Self {
+        let mut button = Self::new(name, ButtonPalette::ghost()).icon(icon);
         button.show_label = false;
         button.width(28.0)
+    }
+
+    /// The square icon button on top of a pane.
+    pub fn overlay(icon: Icon, name: &'a str) -> Self {
+        let mut button = Self::new(name, ButtonPalette::overlay()).icon(icon);
+        button.show_label = false;
+        button.height = 24.0;
+        button.radius = theme::RADIUS_SM;
+        button.glyph = 12.0;
+        button.width(24.0)
+    }
+
+    /// One segment of a switch on top of a pane.
+    pub fn segment(label: &'a str, selected: bool) -> Self {
+        let mut button = Self::new(label, ButtonPalette::segment(selected)).selected(selected);
+        button.height = 20.0;
+        button.text_size = 11.5;
+        button.radius = 3.0;
+        button
     }
 
     pub fn icon(mut self, icon: Icon) -> Self {
@@ -254,14 +289,19 @@ impl Widget for Button<'_> {
         } else {
             self.palette.inactive
         };
-        let radius = ui.visuals().widgets.inactive.corner_radius;
         let painter = ui.painter();
-        painter.rect(rect, radius, look.fill, look.stroke, StrokeKind::Inside);
-        focus_ring(ui, &response, self.palette.focus(look));
+        painter.rect(
+            rect,
+            self.radius,
+            look.fill,
+            look.stroke,
+            StrokeKind::Inside,
+        );
+        focus_ring(ui, &response, self.radius);
 
         if !self.show_label {
             if let Some(icon) = self.icon {
-                let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+                let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(self.glyph));
                 paint_icon(painter, icon_rect, icon, look.text);
             }
             return response;
@@ -297,10 +337,9 @@ fn paint_keycap(ui: &Ui, right: Pos2, text: &str) {
     let galley = painter.layout_no_wrap(text.into(), FontId::monospace(10.5), theme::MUTED);
     let width = galley.size().x + 10.0;
     let rect = Rect::from_center_size(pos2(right.x - width * 0.5, right.y), vec2(width, 18.0));
-    let radius = theme::RADIUS_SM.min(f32::from(visuals.window_corner_radius.nw));
     painter.rect(
         rect,
-        radius,
+        theme::RADIUS_SM,
         visuals.extreme_bg_color,
         visuals.window_stroke,
         StrokeKind::Inside,
@@ -309,7 +348,7 @@ fn paint_keycap(ui: &Ui, right: Pos2, text: &str) {
 }
 
 /// Paints a card over the whole window while a file is dragged over it.
-pub fn drop_overlay(ctx: &egui::Context, text: &str, forced_colors: bool) {
+pub fn drop_overlay(ctx: &egui::Context, text: &str) {
     let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop"));
     let painter = ctx.layer_painter(layer);
     let screen = ctx.content_rect();
@@ -320,16 +359,12 @@ pub fn drop_overlay(ctx: &egui::Context, text: &str, forced_colors: bool) {
     );
     let card = egui::Align2::CENTER_CENTER.align_size_within_rect(vec2(320.0, 148.0), screen);
     let visuals = ctx.global_style().visuals.clone();
-    let (border, color) = if forced_colors {
-        (Color32::WHITE, Color32::WHITE)
-    } else {
-        (theme::BORDER_STRONG, theme::TEXT)
-    };
+    let color = theme::TEXT;
     painter.rect(
         card,
         visuals.window_corner_radius,
         visuals.window_fill,
-        Stroke::new(2.0, border),
+        Stroke::new(2.0, theme::BORDER_STRONG),
         StrokeKind::Inside,
     );
     paint_icon(
@@ -347,15 +382,82 @@ pub fn drop_overlay(ctx: &egui::Context, text: &str, forced_colors: bool) {
     );
 }
 
-/// Outlines the focused widget in `color`, which must stand out from its fill.
-pub fn focus_ring(ui: &Ui, response: &Response, color: Color32) {
+/// Outlines the focused widget.
+pub fn focus_ring(ui: &Ui, response: &Response, radius: f32) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect,
-            ui.visuals().widgets.inactive.corner_radius,
-            Stroke::new(2.0, color),
+            radius,
+            Stroke::new(2.0, theme::FOCUS),
             StrokeKind::Inside,
         );
+    }
+}
+
+/// What stands before the name in a [`viewport_header_chip`].
+#[derive(Clone, Copy, Debug)]
+pub enum HeaderLead {
+    Bar(Color32),
+    Icon(Icon),
+}
+
+/// Title chip in the top-left corner of a pane. The detail is left out where it would reach past
+/// `max_right`.
+pub fn viewport_header_chip(
+    painter: &Painter,
+    pane: Rect,
+    name: &str,
+    detail: &str,
+    lead: HeaderLead,
+    max_right: f32,
+) {
+    let (name_color, lead_width) = match lead {
+        HeaderLead::Bar(color) => (color, 9.0),
+        HeaderLead::Icon(_) => (theme::TEXT, 17.0),
+    };
+    let name = painter.layout_no_wrap(name.into(), FontId::proportional(12.5), name_color);
+    let has_detail = !detail.is_empty();
+    let detail = painter.layout_no_wrap(
+        detail.into(),
+        FontId::monospace(11.5),
+        theme::TEXT_SECONDARY,
+    );
+    let short = (lead_width + name.size().x + 14.0).ceil();
+    let long = (short + 10.0 + detail.size().x).ceil();
+    let left_top = pane.min + vec2(8.0, 8.0);
+    let show_detail = has_detail && left_top.x + long <= max_right;
+    let width = if show_detail { long } else { short };
+    let chip = Rect::from_min_size(left_top, vec2(width, 24.0));
+    painter.rect(
+        chip,
+        theme::RADIUS_SM,
+        theme::OVERLAY_BG,
+        Stroke::new(1.0, theme::OVERLAY_BORDER),
+        StrokeKind::Inside,
+    );
+    let x = chip.left() + 7.0;
+    let middle = chip.center().y;
+    match lead {
+        HeaderLead::Bar(color) => {
+            let bar = Rect::from_center_size(pos2(x + 1.5, middle), vec2(3.0, 12.0));
+            painter.rect_filled(bar, 1.5, color);
+        }
+        HeaderLead::Icon(icon) => {
+            let glyph = Rect::from_center_size(pos2(x + 6.0, middle), Vec2::splat(12.0));
+            paint_icon(painter, glyph, icon, theme::TEXT_SECONDARY);
+        }
+    }
+    let name_at = pos2(x + lead_width, middle - name.size().y * 0.5);
+    painter.galley(name_at, name, name_color);
+    if show_detail {
+        let x = chip.right() - 7.0 - detail.size().x;
+        painter.vline(
+            x - 5.0,
+            (chip.top() + 6.0)..=(chip.bottom() - 6.0),
+            Stroke::new(1.0, theme::BORDER),
+        );
+        let detail_at = pos2(x, middle - detail.size().y * 0.5);
+        painter.galley(detail_at, detail, theme::TEXT_SECONDARY);
     }
 }
 
@@ -385,19 +487,17 @@ pub fn field_text(text: &str) -> RichText {
 }
 
 /// A checkbox whose empty box stands out from the card behind it.
-pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str, forced_colors: bool) -> Response {
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     ui.scope(|ui| {
-        if !forced_colors {
-            let widgets = &mut ui.visuals_mut().widgets;
-            widgets.inactive.bg_fill = theme::WELL;
-            for state in [
-                &mut widgets.inactive,
-                &mut widgets.hovered,
-                &mut widgets.active,
-            ] {
-                state.bg_stroke = Stroke::new(1.0, theme::BORDER_STRONG);
-                state.corner_radius = egui::CornerRadius::same(3);
-            }
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_fill = theme::WELL;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_stroke = Stroke::new(1.0, theme::BORDER_STRONG);
+            state.corner_radius = egui::CornerRadius::same(3);
         }
         ui.checkbox(checked, label)
     })
@@ -429,7 +529,6 @@ pub fn modal(
     title: &str,
     message: &str,
     buttons: &[(&str, ButtonPalette)],
-    forced_colors: bool,
 ) -> ModalResponse {
     let mut close = false;
     let mut clicked = None;
@@ -456,11 +555,7 @@ pub fn modal(
                 ui.label(RichText::new(title).size(15.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui
-                        .add(Button::icon_only(
-                            Icon::Close,
-                            "Close dialog",
-                            forced_colors,
-                        ))
+                        .add(Button::icon_only(Icon::Close, "Close dialog"))
                         .on_hover_text("Close (Esc)")
                         .clicked();
                 });

@@ -40,13 +40,10 @@ pub const OVERLAY_BORDER: Color32 = Color32::from_rgba_premultiplied(54, 60, 72,
 
 // Colours that carry meaning in the volume and its previews.
 pub const TEAL: Color32 = Color32::from_rgb(36, 200, 219);
-pub const YELLOW: Color32 = Color32::from_rgb(255, 193, 49);
 pub const PAINT_GREEN: Color32 = Color32::from_rgb(0x42, 0xd6, 0x7c);
 pub const ERASE_RED: Color32 = Color32::from_rgb(0xff, 0x5b, 0x45);
 pub const BRIDGE_AMBER: Color32 = Color32::from_rgb(0xf4, 0xa6, 0x2a);
 
-/// Fill of a selected button under the pointer.
-const SELECTED_HOVERED: Color32 = Color32::from_rgb(62, 71, 89);
 /// Idle scrollbar thumb: at least 3:1 against its `WELL` rail.
 const SCROLL_HANDLE: Color32 = Color32::from_rgb(96, 107, 129);
 
@@ -65,9 +62,8 @@ pub const fn plane_color(axis: SliceAxis) -> Color32 {
     }
 }
 
-/// Installs the fonts and style. `forced_colors` replaces the colours with black and white and
-/// squares every corner.
-pub fn apply(ctx: &egui::Context, forced_colors: bool) {
+/// Installs the fonts and style.
+pub fn apply(ctx: &egui::Context) {
     // The default fonts stay behind these two as fallback for characters they lack.
     let mut fonts = FontDefinitions::default();
     for (name, family, data) in [
@@ -145,43 +141,11 @@ pub fn apply(ctx: &egui::Context, forced_colors: bool) {
             state.corner_radius = radius;
             state.expansion = 0.0;
         }
-
-        if forced_colors {
-            force_colors(visuals);
-        }
     });
 }
 
-fn force_colors(visuals: &mut egui::Visuals) {
-    let (black, white) = (Color32::BLACK, Color32::WHITE);
-    visuals.panel_fill = black;
-    visuals.window_fill = black;
-    visuals.window_stroke = Stroke::new(1.0, white);
-    visuals.window_corner_radius = CornerRadius::ZERO;
-    visuals.menu_corner_radius = CornerRadius::ZERO;
-    visuals.extreme_bg_color = black;
-    visuals.faint_bg_color = black;
-    visuals.override_text_color = Some(white);
-    visuals.selection.bg_fill = white;
-    visuals.selection.stroke = Stroke::new(2.0, black);
-    let widgets = &mut visuals.widgets;
-    for (state, fill, fg) in [
-        (&mut widgets.noninteractive, black, white),
-        (&mut widgets.inactive, black, white),
-        (&mut widgets.hovered, white, black),
-        (&mut widgets.active, white, black),
-        (&mut widgets.open, black, white),
-    ] {
-        state.bg_fill = fill;
-        state.weak_bg_fill = fill;
-        state.bg_stroke = Stroke::new(1.0, white);
-        state.fg_stroke = Stroke::new(1.0, fg);
-        state.corner_radius = CornerRadius::ZERO;
-    }
-}
-
 /// `base` with a solid scrollbar whose thumb stands out from the rail in every state.
-pub fn scroll_bar_style(base: &egui::Style, forced_colors: bool) -> egui::Style {
+pub fn scroll_bar_style(base: &egui::Style) -> egui::Style {
     let mut style = base.clone();
     style.spacing.scroll = egui::style::ScrollStyle::solid();
     let widgets = &mut style.visuals.widgets;
@@ -190,7 +154,7 @@ pub fn scroll_bar_style(base: &egui::Style, forced_colors: bool) -> egui::Style 
         (&mut widgets.hovered, MUTED),
         (&mut widgets.active, TEXT),
     ] {
-        state.bg_fill = if forced_colors { Color32::WHITE } else { fill };
+        state.bg_fill = fill;
     }
     style
 }
@@ -208,7 +172,6 @@ pub struct ButtonPalette {
     pub inactive: ButtonAppearance,
     pub hovered: ButtonAppearance,
     pub active: ButtonAppearance,
-    forced_colors: bool,
 }
 
 impl ButtonPalette {
@@ -222,38 +185,21 @@ impl ButtonPalette {
             inactive,
             hovered,
             active,
-            forced_colors: false,
         }
-    }
-
-    fn forced(states: [(Color32, Color32, Color32); 3]) -> Self {
-        Self {
-            forced_colors: true,
-            ..Self::new(states)
-        }
-    }
-
-    /// The colour of the focus ring on a button that looks like `look`. With forced colors only
-    /// the text is sure to stand out from the fill.
-    pub const fn focus(&self, look: ButtonAppearance) -> Color32 {
-        if self.forced_colors { look.text } else { FOCUS }
     }
 
     /// A plain button.
-    pub fn secondary(forced_colors: bool) -> Self {
-        Self::selection(false, None, forced_colors)
+    pub fn secondary() -> Self {
+        Self::selection(false, None)
     }
 
     /// The main action of a dialog or card.
-    pub fn primary(forced_colors: bool) -> Self {
-        Self::selection(true, None, forced_colors)
+    pub fn primary() -> Self {
+        Self::selection(true, None)
     }
 
     /// An action that discards something.
-    pub fn danger(forced_colors: bool) -> Self {
-        if forced_colors {
-            return Self::secondary(true);
-        }
+    pub fn danger() -> Self {
         Self::new([
             (ERROR_BG, ERROR_BORDER, ERROR),
             (ERROR_BORDER, ERROR, TEXT),
@@ -262,10 +208,7 @@ impl ButtonPalette {
     }
 
     /// An icon button without a frame of its own.
-    pub fn ghost(forced_colors: bool) -> Self {
-        if forced_colors {
-            return Self::secondary(true);
-        }
+    pub fn ghost() -> Self {
         Self::new([
             (Color32::TRANSPARENT, Color32::TRANSPARENT, MUTED),
             (HOVERED, BORDER, TEXT),
@@ -273,31 +216,41 @@ impl ButtonPalette {
         ])
     }
 
+    /// A small button on top of a pane.
+    pub fn overlay() -> Self {
+        Self::new([
+            (OVERLAY_BG, OVERLAY_BORDER, MUTED),
+            (HOVERED, BORDER_STRONG, TEXT),
+            (SELECTED, BORDER_STRONG, TEXT),
+        ])
+    }
+
+    /// A segment of a switch whose frame is already painted.
+    pub fn segment(selected: bool) -> Self {
+        if selected {
+            return Self::selection(true, None);
+        }
+        Self::new([
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY),
+            (HOVERED, Color32::TRANSPARENT, TEXT),
+            (SELECTED, BORDER_STRONG, TEXT),
+        ])
+    }
+
     /// One of several choices. Selection is neutral unless `accent` gives the choice a meaning.
-    pub fn selection(selected: bool, accent: Option<Color32>, forced_colors: bool) -> Self {
-        let (black, white) = (Color32::BLACK, Color32::WHITE);
-        match (forced_colors, selected, accent) {
-            (true, true, _) => Self::forced([
-                (white, white, black),
-                (black, white, white),
-                (black, white, white),
-            ]),
-            (true, false, _) => Self::forced([
-                (black, white, white),
-                (white, white, black),
-                (white, white, black),
-            ]),
-            (false, true, Some(accent)) => Self::new([
+    pub fn selection(selected: bool, accent: Option<Color32>) -> Self {
+        match (selected, accent) {
+            (true, Some(accent)) => Self::new([
                 (translucent(accent, 52), accent, TEXT),
                 (translucent(accent, 82), accent, TEXT),
                 (translucent(accent, 112), accent, TEXT),
             ]),
-            (false, true, None) => Self::new([
+            (true, None) => Self::new([
                 (SELECTED, BORDER_STRONG, TEXT),
-                (SELECTED_HOVERED, TEXT_SECONDARY, TEXT),
+                (SELECTED, TEXT_SECONDARY, TEXT),
                 (HOVERED, TEXT_SECONDARY, TEXT),
             ]),
-            (false, false, _) => Self::new([
+            (false, _) => Self::new([
                 (CONTROL, BORDER_SUBTLE, TEXT),
                 (HOVERED, BORDER, TEXT),
                 (SELECTED, BORDER_STRONG, TEXT),

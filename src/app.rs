@@ -21,8 +21,8 @@ use crate::{
         FlyCollisionMode, FlyMovement, FlyMovementBasis, SceneBridge, VolumePaintCallback,
         VolumeViewMode, VoxelHighlightKind, leak_compute_supported,
     },
-    theme::{self, BRIDGE_AMBER, ButtonPalette, ERASE_RED, PAINT_GREEN, TEAL, YELLOW, translucent},
-    ui::{self, Button, Icon},
+    theme::{self, BRIDGE_AMBER, ButtonPalette, ERASE_RED, PAINT_GREEN, TEAL, translucent},
+    ui::{self, Button, HeaderLead, Icon},
     volume::{DocumentSummary, SliceAxis, SliceImage, SpatialUnits, Tool},
 };
 
@@ -44,9 +44,11 @@ const REPAIR_PANEL_MAX_WINDOW_FRACTION: f32 = 0.45;
 const REPAIR_PANEL_ABSOLUTE_MAX_WIDTH: f32 = 440.0;
 const WORKSPACE_GAP: f32 = 8.0;
 const CONTROL_MIN_HEIGHT: f32 = 28.0;
-const PANE_HEADER_CONTROL_INSET: f32 = 5.0;
+const PANE_HEADER_INSET: f32 = 8.0;
+const PANE_HEADER_CONTROL_SIZE: f32 = 24.0;
 const PANE_HEADER_CONTROL_GAP: f32 = 5.0;
-const PANE_HEADER_HEIGHT: f32 = CONTROL_MIN_HEIGHT + 2.0 * PANE_HEADER_CONTROL_INSET;
+/// The controls stand above the picture, never on it: every voxel stays reachable by the tools.
+const PANE_HEADER_HEIGHT: f32 = PANE_HEADER_INSET + PANE_HEADER_CONTROL_SIZE + 6.0;
 const PANE_CONTENT_INSET: f32 = 6.0;
 const WORKSPACE_MIN_PANE_WIDTH: f32 = 280.0;
 const WORKSPACE_MIN_PANE_HEIGHT: f32 = 160.0;
@@ -404,7 +406,6 @@ pub struct VoxelInkApp {
     dialog: Option<(DialogPurpose, Receiver<Option<PathBuf>>)>,
     dialog_copy_request: Option<SaveRequest>,
     allow_exit: bool,
-    forced_colors: bool,
     reduced_motion: bool,
     stroke: Option<UiStroke>,
     bridge_commit: Option<PendingBridgeCommit>,
@@ -426,9 +427,8 @@ pub struct VoxelInkApp {
 impl VoxelInkApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let forced_colors = env_flag("VOXEL_INK_FORCED_COLORS");
         let reduced_motion = env_flag("VOXEL_INK_REDUCED_MOTION");
-        theme::apply(&cc.egui_ctx, forced_colors);
+        theme::apply(&cc.egui_ctx);
         let icon = eframe::icon_data::from_png_bytes(LOGO_BYTES)
             .expect("the embedded VoxelInk logo must be a valid PNG");
         let logo_image = egui::ColorImage::from_rgba_unmultiplied(
@@ -516,7 +516,6 @@ impl VoxelInkApp {
             dialog: None,
             dialog_copy_request: None,
             allow_exit: false,
-            forced_colors,
             reduced_motion,
             stroke: None,
             bridge_commit: None,
@@ -1028,7 +1027,7 @@ impl VoxelInkApp {
         if let Some(path) = dropped {
             self.guard_or_execute(GuardAction::OpenPath(path));
         } else if hovering {
-            ui::drop_overlay(ctx, "Drop a volume to open", self.forced_colors);
+            ui::drop_overlay(ctx, "Drop a volume to open");
         }
     }
 
@@ -1386,7 +1385,7 @@ impl VoxelInkApp {
     }
 
     fn toolbar(&mut self, root: &mut egui::Ui) {
-        let surface = self.fill(theme::BACKGROUND);
+        let surface = theme::BACKGROUND;
         egui::Panel::top("voxel-ink-toolbar")
             .frame(
                 egui::Frame::new()
@@ -1403,8 +1402,7 @@ impl VoxelInkApp {
                             .fit_to_exact_size(Vec2::splat(22.0))
                             .alt_text("VoxelInk logo"),
                     );
-                    let forced_colors = self.forced_colors;
-                    let secondary = ButtonPalette::secondary(forced_colors);
+                    let secondary = ButtonPalette::secondary();
                     let edit_commands_ready = !self.has_edit_interaction();
                     if ui
                         .add_enabled(
@@ -1449,10 +1447,7 @@ impl VoxelInkApp {
                         .as_ref()
                         .is_some_and(|summary| summary.can_redo);
                     if ui
-                        .add_enabled(
-                            ready && can_undo,
-                            Button::icon_only(Icon::Undo, "Undo", forced_colors),
-                        )
+                        .add_enabled(ready && can_undo, Button::icon_only(Icon::Undo, "Undo"))
                         .on_hover_text(format!("Undo ({CMD_KEY}+Z)"))
                         .clicked()
                     {
@@ -1460,10 +1455,7 @@ impl VoxelInkApp {
                         let _ = self.send_command(EngineCommand::Undo);
                     }
                     if ui
-                        .add_enabled(
-                            ready && can_redo,
-                            Button::icon_only(Icon::Redo, "Redo", forced_colors),
-                        )
+                        .add_enabled(ready && can_redo, Button::icon_only(Icon::Redo, "Redo"))
                         .on_hover_text(format!("Redo ({CMD_KEY}+Shift+Z or {CMD_KEY}+Y)"))
                         .clicked()
                     {
@@ -1475,9 +1467,9 @@ impl VoxelInkApp {
                             let name = display_name(&summary.source_path);
                             let text = if summary.is_dirty() {
                                 egui::RichText::new(format!("{name}  • modified"))
-                                    .color(self.color(theme::WARNING))
+                                    .color(theme::WARNING)
                             } else {
-                                egui::RichText::new(name).color(self.color(theme::TEXT_SECONDARY))
+                                egui::RichText::new(name).color(theme::TEXT_SECONDARY)
                             };
                             ui.add(egui::Label::new(text).truncate());
                         });
@@ -1487,7 +1479,7 @@ impl VoxelInkApp {
     }
 
     fn repair_panel(&mut self, root: &mut egui::Ui) {
-        let surface = self.fill(theme::BACKGROUND);
+        let surface = theme::BACKGROUND;
         let maximum_width = (root.available_width() * REPAIR_PANEL_MAX_WINDOW_FRACTION)
             .clamp(REPAIR_PANEL_MIN_WIDTH, REPAIR_PANEL_ABSOLUTE_MAX_WIDTH);
         let panel = egui::Panel::left("voxel-ink-repair-panel")
@@ -1503,7 +1495,7 @@ impl VoxelInkApp {
             )
             .show(root, |ui| {
                 let content_style = ui.style().clone();
-                let scroll_bar_style = theme::scroll_bar_style(ui.style(), self.forced_colors);
+                let scroll_bar_style = theme::scroll_bar_style(ui.style());
                 ui.set_style(scroll_bar_style);
                 egui::ScrollArea::vertical()
                     .id_salt("voxel-ink-repair-scroll")
@@ -1530,9 +1522,9 @@ impl VoxelInkApp {
                         ui.add_space(8.0);
 
                         let card = egui::Frame::new()
-                            .fill(self.fill(theme::RAISED))
-                            .stroke(egui::Stroke::new(1.0, self.color(theme::BORDER_SUBTLE)))
-                            .corner_radius(self.radius(theme::RADIUS))
+                            .fill(theme::RAISED)
+                            .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(theme::RADIUS)
                             .inner_margin(egui::Margin::same(10));
                         ui::section_label(ui, "Seal openings");
                         let card_width = ui.available_width();
@@ -1557,7 +1549,6 @@ impl VoxelInkApp {
                                         "Inspect (I)",
                                         self.tool == Tool::Inspect,
                                         tool_accent(Tool::Inspect),
-                                        self.forced_colors,
                                     )
                                     .on_hover_text(
                                         "Move through slices and rotate or pan the 3D view",
@@ -1571,7 +1562,6 @@ impl VoxelInkApp {
                                         "Paint (B)",
                                         self.tool == Tool::Paint,
                                         tool_accent(Tool::Paint),
-                                        self.forced_colors,
                                     )
                                     .on_hover_text("Fill the highlighted voxels")
                                     .clicked()
@@ -1585,7 +1575,6 @@ impl VoxelInkApp {
                                         "Erase (E)",
                                         self.tool == Tool::Erase,
                                         tool_accent(Tool::Erase),
-                                        self.forced_colors,
                                     )
                                     .on_hover_text("Remove the highlighted voxels")
                                     .clicked()
@@ -1597,7 +1586,6 @@ impl VoxelInkApp {
                                         "Bridge (L)",
                                         self.tool == Tool::Bridge,
                                         tool_accent(Tool::Bridge),
-                                        self.forced_colors,
                                     )
                                     .on_hover_text(
                                         "Drag between two points to add one solid connection",
@@ -1619,7 +1607,7 @@ ui::hairline(ui);
 ui.add_space(4.0);
                                 ui.add_enabled_ui(ready, |ui| {
                                     if let Some(brush_accent) =
-                                        brush_accent.filter(|_| !self.forced_colors)
+                                        brush_accent
                                     {
                                         let visuals = ui.visuals_mut();
                                         visuals.selection.bg_fill = brush_accent;
@@ -1634,7 +1622,6 @@ ui.add_space(4.0);
                                             "Round (R)",
                                             self.brush_shape == BrushShape::Round,
                                             brush_accent,
-                                            self.forced_colors,
                                         )
                                         .clicked()
                                         {
@@ -1645,7 +1632,6 @@ ui.add_space(4.0);
                                             "Square (Q)",
                                             self.brush_shape == BrushShape::Square,
                                             brush_accent,
-                                            self.forced_colors,
                                         )
                                         .clicked()
                                         {
@@ -1660,7 +1646,6 @@ ui.add_space(4.0);
                                             "One slice (1)",
                                             self.brush_depth == BrushDepth::Slice,
                                             brush_accent,
-                                            self.forced_colors,
                                         )
                                         .clicked()
                                         {
@@ -1671,7 +1656,6 @@ ui.add_space(4.0);
                                             "3D volume (3)",
                                             self.brush_depth == BrushDepth::Volume,
                                             brush_accent,
-                                            self.forced_colors,
                                         )
                                         .clicked()
                                         {
@@ -1706,7 +1690,6 @@ ui.add_space(4.0);
                                                         self.brush_size_unit
                                                             == BrushSizeUnit::Millimeters,
                                                         brush_accent,
-                                                        self.forced_colors,
                                                     )
                                                     .clicked()
                                                     {
@@ -1719,7 +1702,6 @@ ui.add_space(4.0);
                                                     "voxels",
                                                     self.brush_size_unit == BrushSizeUnit::Voxels,
                                                     brush_accent,
-                                                    self.forced_colors,
                                                 )
                                                 .clicked()
                                                 {
@@ -1867,7 +1849,6 @@ ui.add_space(4.0);
                                     "Level",
                                     movement_basis == FlyMovementBasis::Level,
                                     None,
-                                    self.forced_colors,
                                 )
                                 .on_hover_text(
                                     "W/S follow camera yaw on world X/Y; A/D strafe on the same level plane",
@@ -1882,7 +1863,6 @@ ui.add_space(4.0);
                                     "Free flight",
                                     movement_basis == FlyMovementBasis::ViewRelative,
                                     None,
-                                    self.forced_colors,
                                 )
                                 .on_hover_text(
                                     "W/S follow the camera's full yaw-and-pitch direction; A/D stay level",
@@ -1906,7 +1886,7 @@ ui.add_space(4.0);
 
                             let mut collide_with_voxels =
                                 self.scene.fly_collision_mode() == FlyCollisionMode::SolidVoxels;
-                            if ui::checkbox(ui, &mut collide_with_voxels, "Collide with solid voxels", self.forced_colors)
+                            if ui::checkbox(ui, &mut collide_with_voxels, "Collide with solid voxels")
                                 .on_hover_text(
                                     "Prevent the Fly camera from entering occupied voxels while allowing movement along their surfaces",
                                 )
@@ -1975,7 +1955,7 @@ ui.add_space(4.0);
                             ui.add_space(8.0);
 
                             let mut voxel_seams = self.scene.voxel_seams();
-                            if ui::checkbox(ui, &mut voxel_seams, "Show voxel outlines (V)", self.forced_colors)
+                            if ui::checkbox(ui, &mut voxel_seams, "Show voxel outlines (V)")
                                 .on_hover_text(
                                     "Show antialiased voxel boundaries in both Orbit and Fly views",
                                 )
@@ -1987,7 +1967,7 @@ ui.add_space(4.0);
                             let mut leak_light = self.leak_light_requested;
                             if ui
 .add_enabled_ui(self.summary.is_some(), |ui| {
-    ui::checkbox(ui, &mut leak_light, "Show leak light (C)", self.forced_colors)
+    ui::checkbox(ui, &mut leak_light, "Show leak light (C)")
 })
 .inner
                                 .on_hover_text(
@@ -2160,7 +2140,7 @@ ui.add_space(4.0);
                             let fill_ready = ready && active_label_visible;
                             let action = Button::new(
                                 "Fill enclosed cavities",
-                                ButtonPalette::primary(self.forced_colors),
+                                ButtonPalette::primary(),
                             )
                             .width(ui.available_width());
                             let response = ui.add_enabled(fill_ready, action);
@@ -2192,7 +2172,7 @@ ui.add_space(4.0);
     }
 
     fn status_bar(&mut self, root: &mut egui::Ui) {
-        let surface = self.fill(theme::BACKGROUND);
+        let surface = theme::BACKGROUND;
         egui::Panel::bottom("voxel-ink-status")
             .frame(
                 egui::Frame::new()
@@ -2212,13 +2192,11 @@ ui.add_space(4.0);
                                 "{} × {} × {}",
                                 summary.dimensions[0], summary.dimensions[1], summary.dimensions[2]
                             ),
-                            self.forced_colors,
                         );
                         status_chip(
                             ui,
                             "Solid",
                             format!("{} occupied", format_count(summary.occupied_count)),
-                            self.forced_colors,
                         );
                         status_chip(
                             ui,
@@ -2227,11 +2205,10 @@ ui.add_space(4.0);
                                 "cursor {}, {}, {}",
                                 summary.cursor[0], summary.cursor[1], summary.cursor[2]
                             ),
-                            self.forced_colors,
                         );
                         if summary.normalized_non_binary {
                             ui.colored_label(
-                                self.color(theme::WARNING),
+                                theme::WARNING,
                                 "non-binary source normalized; save required",
                             );
                         }
@@ -2241,24 +2218,18 @@ ui.add_space(4.0);
                         ));
                     }
                     if let Some(notice) = &self.preview_notice {
-                        ui.colored_label(self.color(theme::WARNING), notice);
+                        ui.colored_label(theme::WARNING, notice);
                     }
                     if let Some(notice) = &self.bridge_notice {
-                        ui.colored_label(self.color(theme::WARNING), notice);
+                        ui.colored_label(theme::WARNING, notice);
                     }
                     if self.mesh_preview_failed {
-                        ui.colored_label(
-                            self.color(theme::WARNING),
-                            "3D preview paused at its memory limit",
-                        );
+                        ui.colored_label(theme::WARNING, "3D preview paused at its memory limit");
                         if ui
                             .add_enabled(
                                 !self.has_edit_interaction(),
-                                Button::new(
-                                    "Retry 3D preview",
-                                    ButtonPalette::secondary(self.forced_colors),
-                                )
-                                .compact(),
+                                Button::new("Retry 3D preview", ButtonPalette::secondary())
+                                    .compact(),
                             )
                             .clicked()
                             && self.send_command(EngineCommand::RebuildPreview)
@@ -2270,11 +2241,7 @@ ui.add_space(4.0);
                         if self.reduced_motion {
                             ui.label("Working");
                         } else {
-                            ui.add(
-                                egui::Spinner::new()
-                                    .size(12.0)
-                                    .color(self.color(theme::TEXT_SECONDARY)),
-                            );
+                            ui.add(egui::Spinner::new().size(12.0).color(theme::TEXT_SECONDARY));
                         }
                         ui.label(match kind {
                             BusyKind::Loading => "Loading…",
@@ -2282,10 +2249,7 @@ ui.add_space(4.0);
                             BusyKind::FillingCavities => "Finding enclosed cavities…",
                         });
                         if ui
-                            .add(
-                                Button::new("Cancel", ButtonPalette::secondary(self.forced_colors))
-                                    .compact(),
-                            )
+                            .add(Button::new("Cancel", ButtonPalette::secondary()).compact())
                             .clicked()
                         {
                             self.engine.cancel_job(job_id);
@@ -2342,10 +2306,9 @@ ui.add_space(4.0);
                     );
                     ui.add_space(14.0);
                     let shortcut = format!("{CMD_KEY}+O");
-                    let open =
-                        Button::new("Open volume…", ButtonPalette::primary(self.forced_colors))
-                            .icon(Icon::FolderOpen)
-                            .shortcut(&shortcut);
+                    let open = Button::new("Open volume…", ButtonPalette::primary())
+                        .icon(Icon::FolderOpen)
+                        .shortcut(&shortcut);
                     if ui.add_enabled(self.busy.is_empty(), open).clicked() {
                         self.guard_or_execute(GuardAction::OpenDialog);
                     }
@@ -2356,7 +2319,7 @@ ui.add_space(4.0);
 
     fn workspace(&mut self, root: &mut egui::Ui) {
         self.pane_keyboard_focus = false;
-        let background = self.fill(theme::WELL);
+        let background = theme::WELL;
         let dialog_open = self.dialog.is_some();
         egui::CentralPanel::default()
             .frame(
@@ -2538,9 +2501,9 @@ ui.add_space(4.0);
 
         let splitter_color = |response: &egui::Response| {
             if response.hovered() || response.dragged() || response.has_focus() {
-                self.color(theme::FOCUS)
+                theme::FOCUS
             } else {
-                self.color(theme::BORDER)
+                theme::BORDER
             }
         };
         ui.painter().rect_filled(
@@ -2562,23 +2525,38 @@ ui.add_space(4.0);
         grid
     }
 
-    /// Paints a pane: a black canvas, a header strip and the hairlines around both.
-    fn paint_pane_frame(&self, painter: &egui::Painter, pane: egui::Rect, header: egui::Rect) {
-        let radius = self.radius(theme::RADIUS) as u8;
-        let line = egui::Stroke::new(1.0, self.color(theme::BORDER_SUBTLE));
-        painter.rect_filled(pane, radius, theme::CANVAS);
-        painter.rect_filled(
-            header,
-            egui::CornerRadius {
-                nw: radius,
-                ne: radius,
-                sw: 0,
-                se: 0,
-            },
-            self.fill(theme::BACKGROUND),
+    /// Paints an empty pane. `accent` marks the one the keyboard acts on.
+    fn paint_pane_frame(painter: &egui::Painter, pane: egui::Rect, accent: Option<Color32>) {
+        let border = if accent.is_some() {
+            theme::BORDER
+        } else {
+            theme::BORDER_SUBTLE
+        };
+        painter.rect(
+            pane,
+            0.0,
+            theme::CANVAS,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
         );
-        painter.hline(header.x_range(), header.bottom(), line);
-        painter.rect_stroke(pane, radius, line, egui::StrokeKind::Inside);
+        if let Some(accent) = accent {
+            painter.hline(
+                pane.x_range(),
+                pane.top() + 1.0,
+                egui::Stroke::new(2.0, accent),
+            );
+        }
+    }
+
+    /// The row at the top of a pane that holds its title and controls.
+    fn pane_controls(pane: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_max(
+            pane.min + Vec2::splat(PANE_HEADER_INSET),
+            egui::pos2(
+                pane.right() - PANE_HEADER_INSET,
+                pane.top() + PANE_HEADER_INSET + PANE_HEADER_CONTROL_SIZE,
+            ),
+        )
     }
 
     fn slice_pane(&mut self, ui: &mut egui::Ui, axis: SliceAxis, actions: &mut FrameStrokeActions) {
@@ -2587,8 +2565,7 @@ ui.add_space(4.0);
             pane_rect.min,
             egui::pos2(pane_rect.right(), pane_rect.top() + PANE_HEADER_HEIGHT),
         );
-        let header_controls = header_rect.shrink(PANE_HEADER_CONTROL_INSET);
-        self.paint_pane_frame(ui.painter(), pane_rect, header_rect);
+        let header_controls = Self::pane_controls(pane_rect);
         let title = match axis {
             SliceAxis::Axial => "Axial",
             SliceAxis::Coronal => "Coronal",
@@ -2605,29 +2582,9 @@ ui.add_space(4.0);
         let last_coordinate = self.summary.as_ref().map_or(0, |summary| {
             summary.dimensions[axis.normal_axis()].saturating_sub(1)
         });
-        let plane_color = self.color(theme::plane_color(axis));
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(pane_rect.left() + 9.0, header_rect.center().y - 6.0),
-                egui::vec2(3.0, 12.0),
-            ),
-            self.radius(1.5),
-            plane_color,
-        );
-        let title_rect = ui.painter().text(
-            egui::pos2(pane_rect.left() + 18.0, header_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            title,
-            egui::FontId::proportional(12.5),
-            plane_color,
-        );
-        ui.painter().text(
-            egui::pos2(title_rect.right() + 10.0, header_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            format!("{coordinate} / {last_coordinate}"),
-            egui::FontId::monospace(11.5),
-            self.color(theme::MUTED),
-        );
+        let plane_color = theme::plane_color(axis);
+        let active = self.maximized_pane.is_none() && self.active_slice == axis;
+        Self::paint_pane_frame(ui.painter(), pane_rect, active.then_some(plane_color));
         let pane = WorkspacePane::Slice(axis);
         let maximized = self.maximized_pane == Some(pane);
         let button_size = egui::vec2(header_controls.height(), header_controls.height());
@@ -2644,10 +2601,7 @@ ui.add_space(4.0);
             (Icon::Maximize, format!("Full screen {title}"))
         };
         let maximize_response = ui
-            .put(
-                button_rect,
-                Button::icon_only(maximize_icon, &maximize_name, self.forced_colors),
-            )
+            .put(button_rect, Button::overlay(maximize_icon, &maximize_name))
             .on_hover_text(if maximized {
                 "Return to the four-view layout (Esc)"
             } else {
@@ -2661,10 +2615,7 @@ ui.add_space(4.0);
         let fit_button_rect =
             button_rect.translate(egui::vec2(-button_size.x - PANE_HEADER_CONTROL_GAP, 0.0));
         if ui
-            .put(
-                fit_button_rect,
-                Button::icon_only(Icon::Fit, "Fit", self.forced_colors),
-            )
+            .put(fit_button_rect, Button::overlay(Icon::Fit, "Fit"))
             .on_hover_text("Fit the complete slice in this pane")
             .clicked()
             && let Some(view) = self.slice_views.get_mut(&axis)
@@ -2675,15 +2626,38 @@ ui.add_space(4.0);
             egui::pos2(fit_button_rect.left() - 75.0, header_controls.top()),
             egui::vec2(70.0, header_controls.height()),
         );
+        ui::viewport_header_chip(
+            ui.painter(),
+            pane_rect,
+            title,
+            &format!("{coordinate} / {last_coordinate}"),
+            HeaderLead::Bar(plane_color),
+            coordinate_rect.left() - PANE_HEADER_CONTROL_GAP,
+        );
         let mut requested_coordinate = coordinate;
         if ui
-            .put(
-                coordinate_rect,
-                egui::DragValue::new(&mut requested_coordinate)
-                    .range(0..=last_coordinate)
-                    .speed(1.0)
-                    .prefix("slice "),
-            )
+            .scope(|ui| {
+                ui.spacing_mut().interact_size.y = PANE_HEADER_CONTROL_SIZE;
+                ui.style_mut().override_font_id = Some(egui::FontId::proportional(11.5));
+                let widgets = &mut ui.visuals_mut().widgets;
+                widgets.inactive.weak_bg_fill = theme::OVERLAY_BG;
+                widgets.inactive.bg_stroke.color = theme::OVERLAY_BORDER;
+                for state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                ] {
+                    state.corner_radius = egui::CornerRadius::same(theme::RADIUS_SM as u8);
+                }
+                ui.put(
+                    coordinate_rect,
+                    egui::DragValue::new(&mut requested_coordinate)
+                        .range(0..=last_coordinate)
+                        .speed(1.0)
+                        .prefix("slice "),
+                )
+            })
+            .inner
             .on_hover_text("Enter or drag to choose an exact slice")
             .changed()
             && requested_coordinate != coordinate
@@ -2743,7 +2717,6 @@ ui.add_space(4.0);
                 height,
                 &self.brush_preview_voxels,
                 kind,
-                self.forced_colors,
             );
         }
         if let Some(anchor) = self.bridge_anchor {
@@ -2756,7 +2729,6 @@ ui.add_space(4.0);
                 height,
                 std::slice::from_ref(&anchor.voxel),
                 VoxelHighlightKind::BridgeAnchor,
-                self.forced_colors,
             );
         }
         let interaction_rect = image_rect.intersect(content);
@@ -2776,15 +2748,8 @@ ui.add_space(4.0);
             self.pane_keyboard_focus = true;
             content_painter.rect_stroke(
                 image_rect,
-                self.radius(theme::RADIUS_SM),
-                egui::Stroke::new(
-                    2.0,
-                    if self.forced_colors {
-                        Color32::WHITE
-                    } else {
-                        YELLOW
-                    },
-                ),
+                theme::RADIUS_SM,
+                egui::Stroke::new(2.0, theme::FOCUS),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2834,6 +2799,7 @@ ui.add_space(4.0);
         if let Some(summary) = &self.summary {
             paint_crosshair(
                 &content_painter,
+                content,
                 image_rect,
                 axis,
                 summary.cursor,
@@ -2846,7 +2812,7 @@ ui.add_space(4.0);
         } else {
             format!("Wheel: slice · {CMD_KEY}+wheel: zoom · Middle/right drag: move")
         };
-        paint_interaction_hint(ui.painter(), content, &slice_hint, self.forced_colors);
+        paint_interaction_hint(ui.painter(), content, &slice_hint);
         let displayed_cursor = self.summary.as_ref().map(|summary| {
             let mut cursor = summary.cursor;
             cursor[axis.normal_axis()] = coordinate;
@@ -2985,8 +2951,8 @@ ui.add_space(4.0);
             pane_rect.min,
             egui::pos2(pane_rect.right(), pane_rect.top() + PANE_HEADER_HEIGHT),
         );
-        let header_controls = header_rect.shrink(PANE_HEADER_CONTROL_INSET);
-        self.paint_pane_frame(ui.painter(), pane_rect, header_rect);
+        let header_controls = Self::pane_controls(pane_rect);
+        Self::paint_pane_frame(ui.painter(), pane_rect, None);
         let pane = WorkspacePane::Volume3D;
         let maximized = self.maximized_pane == Some(pane);
         let button_size = egui::vec2(header_controls.height(), header_controls.height());
@@ -3003,10 +2969,7 @@ ui.add_space(4.0);
             (Icon::Maximize, "Full screen 3D")
         };
         let maximize_response = ui
-            .put(
-                maximize_rect,
-                Button::icon_only(maximize_icon, maximize_name, self.forced_colors),
-            )
+            .put(maximize_rect, Button::overlay(maximize_icon, maximize_name))
             .on_hover_text(if maximized {
                 "Return to the four-view layout (Esc)"
             } else {
@@ -3021,7 +2984,7 @@ ui.add_space(4.0);
         let reset_response = ui
             .put(
                 reset_rect,
-                Button::icon_only(Icon::Reset, "Reset view (Home)", self.forced_colors),
+                Button::overlay(Icon::Reset, "Reset view (Home)"),
             )
             .on_hover_text(match self.scene.view_mode() {
                 VolumeViewMode::Orbit => {
@@ -3034,25 +2997,36 @@ ui.add_space(4.0);
         if reset_response.clicked() {
             self.scene.reset_view();
         }
-        let fly_width = 42.0;
-        let orbit_width = 58.0;
-        let selector_right = reset_rect.left() - PANE_HEADER_CONTROL_GAP;
-        let fly_rect = egui::Rect::from_min_size(
-            egui::pos2(selector_right - fly_width, header_controls.top()),
-            egui::vec2(fly_width, header_controls.height()),
-        );
-        let orbit_rect = egui::Rect::from_min_size(
+        // Orbit and Fly are one switch: two segments in a frame with a 2 pt rim.
+        let (orbit_width, fly_width) = (46.0, 34.0);
+        let switch_width = orbit_width + fly_width + 6.0;
+        let switch_rect = egui::Rect::from_min_size(
             egui::pos2(
-                fly_rect.left() - PANE_HEADER_CONTROL_GAP - orbit_width,
+                reset_rect.left() - PANE_HEADER_CONTROL_GAP - switch_width,
                 header_controls.top(),
             ),
-            egui::vec2(orbit_width, header_controls.height()),
+            egui::vec2(switch_width, header_controls.height()),
+        );
+        ui.painter().rect(
+            switch_rect,
+            theme::RADIUS_SM,
+            theme::OVERLAY_BG,
+            egui::Stroke::new(1.0, theme::OVERLAY_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let segments = switch_rect.shrink(2.0);
+        let orbit_rect =
+            egui::Rect::from_min_size(segments.min, egui::vec2(orbit_width, segments.height()));
+        let fly_rect = egui::Rect::from_min_max(
+            egui::pos2(orbit_rect.right() + 2.0, segments.top()),
+            segments.max,
         );
         let current_mode = self.scene.view_mode();
         let orbit_selected = current_mode == VolumeViewMode::Orbit;
         let orbit_response = ui.put(
             orbit_rect,
-            view_mode_button("Orbit", "Orbit view", orbit_selected, self.forced_colors)
+            Button::segment("Orbit", orbit_selected)
+                .name("Orbit view")
                 .width(orbit_width),
         );
         let mut fly_builder = egui::UiBuilder::new().max_rect(fly_rect);
@@ -3064,7 +3038,8 @@ ui.add_space(4.0);
             .scope_builder(fly_builder, |ui| {
                 ui.put(
                     fly_rect,
-                    view_mode_button("Fly", "Fly view", fly_selected, self.forced_colors)
+                    Button::segment("Fly", fly_selected)
+                        .name("Fly view")
                         .width(fly_width),
                 )
             })
@@ -3074,16 +3049,13 @@ ui.add_space(4.0);
         } else if fly_response.clicked() && self.summary.is_some() {
             self.select_volume_view_mode(ui.ctx(), VolumeViewMode::Fly);
         }
-        ui.painter().text(
-            egui::pos2(pane_rect.left() + 9.0, header_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            if orbit_rect.left() - pane_rect.left() < 70.0 {
-                "3D"
-            } else {
-                "3D View"
-            },
-            egui::FontId::proportional(12.5),
-            self.color(theme::TEXT),
+        ui::viewport_header_chip(
+            ui.painter(),
+            pane_rect,
+            "3D",
+            "",
+            HeaderLead::Icon(Icon::Cube3d),
+            switch_rect.left(),
         );
         let content = egui::Rect::from_min_max(
             egui::pos2(
@@ -3093,7 +3065,7 @@ ui.add_space(4.0);
             pane_rect.max - egui::vec2(PANE_CONTENT_INSET, PANE_CONTENT_INSET),
         );
         ui.painter()
-            .rect_filled(content, self.radius(theme::RADIUS_SM), theme::CANVAS);
+            .rect_filled(content, theme::RADIUS_SM, theme::CANVAS);
         self.scene
             .set_aspect(content.width() / content.height().max(1.0));
         if self.gpu_renderer_available {
@@ -3170,10 +3142,9 @@ ui.add_space(4.0);
             } else {
                 controls
             },
-            self.forced_colors,
         );
         if view_mode == VolumeViewMode::Fly {
-            paint_fly_reticle(ui.painter(), content, self.forced_colors);
+            paint_fly_reticle(ui.painter(), content);
             let capture_text = if self.fly_captured {
                 "Mouse captured; press Escape to release"
             } else {
@@ -3183,19 +3154,12 @@ ui.add_space(4.0);
                 egui::pos2(content.center().x, content.top() + 16.0),
                 egui::vec2((content.width() - 16.0).max(1.0), 22.0),
             );
-            ui.painter().rect_filled(
-                capture_rect,
-                self.radius(theme::RADIUS_SM),
-                self.fill(theme::OVERLAY_BG),
-            );
+            ui.painter()
+                .rect_filled(capture_rect, theme::RADIUS_SM, theme::OVERLAY_BG);
             let capture_response = ui.put(
                 capture_rect,
-                egui::Label::new(
-                    egui::RichText::new(capture_text)
-                        .color(self.color(theme::TEXT))
-                        .small(),
-                )
-                .truncate(),
+                egui::Label::new(egui::RichText::new(capture_text).color(theme::TEXT).small())
+                    .truncate(),
             );
             capture_response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Label, true, capture_text)
@@ -3205,15 +3169,8 @@ ui.add_space(4.0);
             self.pane_keyboard_focus = true;
             ui.painter().rect_stroke(
                 content,
-                self.radius(theme::RADIUS_SM),
-                egui::Stroke::new(
-                    2.0,
-                    if self.forced_colors {
-                        Color32::WHITE
-                    } else {
-                        YELLOW
-                    },
-                ),
+                theme::RADIUS_SM,
+                egui::Stroke::new(2.0, theme::FOCUS),
                 egui::StrokeKind::Inside,
             );
         }
@@ -3449,8 +3406,7 @@ ui.add_space(4.0);
                 ctx,
                 "VoxelInk could not complete the operation",
                 &message,
-                &[("OK", ButtonPalette::primary(self.forced_colors))],
-                self.forced_colors,
+                &[("OK", ButtonPalette::primary())],
             );
             if response.clicked.is_some() || response.dismissed {
                 self.error_message = None;
@@ -3460,9 +3416,9 @@ ui.add_space(4.0);
         let Some(prompt) = self.prompt.clone() else {
             return;
         };
-        let secondary = ButtonPalette::secondary(self.forced_colors);
-        let primary = ButtonPalette::primary(self.forced_colors);
-        let danger = ButtonPalette::danger(self.forced_colors);
+        let secondary = ButtonPalette::secondary();
+        let primary = ButtonPalette::primary();
+        let danger = ButtonPalette::danger();
         let cancel = ("Cancel", secondary, PromptChoice::Cancel);
         let copy = ("Save a copy…", primary, PromptChoice::SaveCopy);
         let (title, message, choices) = match &prompt {
@@ -3495,7 +3451,7 @@ ui.add_space(4.0);
             .iter()
             .map(|&(label, palette, _)| (label, palette))
             .collect();
-        let response = ui::modal(ctx, title, message, &buttons, self.forced_colors);
+        let response = ui::modal(ctx, title, message, &buttons);
         let choice = response
             .clicked
             .map(|index| choices[index].2)
@@ -4102,28 +4058,6 @@ ui.add_space(4.0);
         edit_id
     }
 
-    /// `color`, or white where forced colors replace the palette.
-    const fn color(&self, color: Color32) -> Color32 {
-        if self.forced_colors {
-            Color32::WHITE
-        } else {
-            color
-        }
-    }
-
-    /// `fill`, or black where forced colors replace the palette.
-    const fn fill(&self, fill: Color32) -> Color32 {
-        if self.forced_colors {
-            Color32::BLACK
-        } else {
-            fill
-        }
-    }
-
-    const fn radius(&self, radius: f32) -> f32 {
-        if self.forced_colors { 0.0 } else { radius }
-    }
-
     fn start_save(&mut self, request: SaveRequest) {
         match self
             .engine
@@ -4333,7 +4267,7 @@ ui.add_space(4.0);
     }
 
     fn slice_color_lut(&self) -> [Color32; 256] {
-        let binary_filled = self.color(TEAL);
+        let binary_filled = TEAL;
         let mut lut = [theme::CANVAS; 256];
         let Some(summary) = &self.summary else {
             lut[1..].fill(binary_filled);
@@ -4386,7 +4320,7 @@ ui.add_space(4.0);
                     )));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let show_all =
-                            Button::new("Show all", ButtonPalette::secondary(self.forced_colors))
+                            Button::new("Show all", ButtonPalette::secondary())
                                 .compact();
                         if ui
                             .add_enabled(ready && any_hidden, show_all)
@@ -4404,7 +4338,7 @@ ui.add_space(4.0);
                     let is_active = entry.id == summary.active_label;
                     let is_solo = multiple_labels && entry.visible && visible_count == 1;
                     let swatch = if !summary.is_multilabel {
-                        self.color(TEAL)
+                        TEAL
                     } else {
                         Color32::from_rgb(entry.color[0], entry.color[1], entry.color[2])
                     };
@@ -4421,7 +4355,7 @@ ui.add_space(4.0);
                                     format!("Solo {}", entry.name)
                                 };
                                 let palette =
-                                    ButtonPalette::selection(is_solo, None, self.forced_colors);
+                                    ButtonPalette::selection(is_solo, None);
                                 let solo_response = ui
                                     .add(
                                         Button::new("Solo", palette)
@@ -4447,7 +4381,6 @@ ui.add_space(4.0);
                                 ui,
                                 entry.visible,
                                 &entry.name,
-                                self.forced_colors,
                             );
                             if eye_response.clicked() {
                                 let mut next_mask = visible_mask;
@@ -4462,7 +4395,6 @@ ui.add_space(4.0);
                                 swatch,
                                 is_active,
                                 row_width,
-                                self.forced_colors,
                             );
                             if select_response.clicked() {
                                 select_label = Some(entry.id);
@@ -4485,7 +4417,7 @@ ui.add_space(4.0);
                             "Active label is hidden — show it to paint, bridge, or fill cavities.",
                         )
                         .small()
-                        .color(self.color(theme::WARNING)),
+                        .color(theme::WARNING),
                     )
                     .wrap(),
                 );
@@ -4497,7 +4429,7 @@ ui::hairline(ui);
 ui.add_space(4.0);
                 let mut protect = summary.protect_other_labels;
                 ui.add_enabled_ui(ready, |ui| {
-                    if ui::checkbox(ui, &mut protect, "Protect other labels", self.forced_colors)
+                    if ui::checkbox(ui, &mut protect, "Protect other labels")
                         .on_hover_text(
                             "When checked, Paint, Bridge, and Erase only affect empty voxels and the active label. Hidden labels are never modified.",
                         )
@@ -4533,7 +4465,7 @@ ui.add_space(4.0);
                 if ui
                     .add_enabled(
                         can_add,
-                        Button::new("+ Add label", ButtonPalette::secondary(self.forced_colors)).width(ui.available_width()),
+                        Button::new("+ Add label", ButtonPalette::secondary()).width(ui.available_width()),
                     )
                     .on_hover_text(tooltip)
                     .clicked()
@@ -4581,14 +4513,14 @@ ui.add_space(4.0);
                                 self.new_label_id
                             ))
                             .small()
-                            .color(self.color(theme::WARNING)),
+                            .color(theme::WARNING),
                         );
                     }
                     ui.columns(2, |columns| {
                         if columns[0]
                             .add_enabled(
                                 !id_in_use,
-                                Button::new("Add", ButtonPalette::primary(self.forced_colors)).width(columns[0].available_width()),
+                                Button::new("Add", ButtonPalette::primary()).width(columns[0].available_width()),
                             )
                             .clicked()
                         {
@@ -4596,7 +4528,7 @@ ui.add_space(4.0);
                         }
                         if columns[1]
                             .add(
-                                Button::new("Cancel", ButtonPalette::secondary(self.forced_colors)).width(columns[1].available_width()),
+                                Button::new("Cancel", ButtonPalette::secondary()).width(columns[1].available_width()),
                             )
                             .clicked()
                         {
@@ -4654,10 +4586,9 @@ fn label_select_button(
     swatch: Color32,
     selected: bool,
     width: f32,
-    forced_colors: bool,
 ) -> egui::Response {
-    let palette = ButtonPalette::selection(selected, None, forced_colors);
-    let radius = if forced_colors { 0.0 } else { theme::RADIUS_SM };
+    let palette = ButtonPalette::selection(selected, None);
+    let radius = theme::RADIUS_SM;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
     let appearance = if response.is_pointer_button_down_on() {
         palette.active
@@ -4674,32 +4605,25 @@ fn label_select_button(
         appearance.stroke,
         egui::StrokeKind::Inside,
     );
-    ui::focus_ring(ui, &response, palette.focus(appearance));
+    ui::focus_ring(ui, &response, radius);
     let swatch_rect = egui::Rect::from_center_size(
         egui::pos2(rect.left() + 12.0, rect.center().y),
         egui::vec2(10.0, 10.0),
     );
     painter.rect(
         swatch_rect,
-        if forced_colors { 0.0 } else { 2.0 },
+        2.0,
         if entry.visible {
             swatch
         } else {
             translucent(swatch, 80)
         },
-        egui::Stroke::new(
-            1.0,
-            if forced_colors {
-                Color32::WHITE
-            } else {
-                Color32::from_white_alpha(96)
-            },
-        ),
+        egui::Stroke::new(1.0, Color32::from_white_alpha(96)),
         egui::StrokeKind::Inside,
     );
     let text_left = swatch_rect.right() + 7.0;
     let text_max_width = (rect.right() - 6.0 - text_left).max(1.0);
-    let text_color = if entry.visible || forced_colors {
+    let text_color = if entry.visible {
         appearance.text
     } else {
         theme::MUTED
@@ -4741,14 +4665,9 @@ fn label_select_button(
     response.on_hover_text(hover)
 }
 
-fn visibility_eye_button(
-    ui: &mut egui::Ui,
-    visible: bool,
-    label_name: &str,
-    forced_colors: bool,
-) -> egui::Response {
-    let palette = ButtonPalette::ghost(forced_colors);
-    let radius = if forced_colors { 0.0 } else { theme::RADIUS_SM };
+fn visibility_eye_button(ui: &mut egui::Ui, visible: bool, label_name: &str) -> egui::Response {
+    let palette = ButtonPalette::ghost();
+    let radius = theme::RADIUS_SM;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 26.0), egui::Sense::click());
     let appearance = if response.is_pointer_button_down_on() {
         palette.active
@@ -4765,9 +4684,9 @@ fn visibility_eye_button(
         appearance.stroke,
         egui::StrokeKind::Inside,
     );
-    ui::focus_ring(ui, &response, palette.focus(appearance));
+    ui::focus_ring(ui, &response, radius);
     let center = rect.center();
-    let icon_color = if visible || forced_colors {
+    let icon_color = if visible {
         appearance.text
     } else {
         theme::MUTED
@@ -4883,26 +4802,10 @@ fn selection_button(
     label: &str,
     selected: bool,
     accent: Option<Color32>,
-    forced_colors: bool,
 ) -> egui::Response {
-    let palette = ButtonPalette::selection(selected, accent, forced_colors);
+    let palette = ButtonPalette::selection(selected, accent);
     let width = ui.available_width();
     ui.add(Button::new(label, palette).selected(selected).width(width))
-}
-
-/// Orbit or Fly in the 3D header; `name` is what screen readers announce.
-fn view_mode_button<'a>(
-    label: &'a str,
-    name: &'a str,
-    selected: bool,
-    forced_colors: bool,
-) -> Button<'a> {
-    Button::new(
-        label,
-        ButtonPalette::selection(selected, None, forced_colors),
-    )
-    .name(name)
-    .selected(selected)
 }
 
 /// Paint, Erase and Bridge share a colour with their previews.
@@ -4920,18 +4823,13 @@ fn compact_selection_button(
     label: &str,
     selected: bool,
     accent: Option<Color32>,
-    forced_colors: bool,
 ) -> egui::Response {
-    let palette = ButtonPalette::selection(selected, accent, forced_colors);
+    let palette = ButtonPalette::selection(selected, accent);
     ui.add(Button::new(label, palette).selected(selected).compact())
 }
 
-fn status_chip(ui: &mut egui::Ui, label: &str, value: String, forced_colors: bool) {
-    let (label_color, value_color) = if forced_colors {
-        (Color32::WHITE, Color32::WHITE)
-    } else {
-        (theme::MUTED, theme::TEXT_SECONDARY)
-    };
+fn status_chip(ui: &mut egui::Ui, label: &str, value: String) {
+    let (label_color, value_color) = (theme::MUTED, theme::TEXT_SECONDARY);
     ui.label(egui::RichText::new(label).size(11.5).color(label_color));
     ui.label(
         egui::RichText::new(value)
@@ -5298,30 +5196,49 @@ fn persistent_hover_position(response: &egui::Response) -> Option<egui::Pos2> {
     response.hover_pos()
 }
 
+/// Two lines that show where the other planes cut this one, in the colours of those planes. They
+/// leave the crossing free. The dark rim keeps them readable on coloured voxels.
 fn paint_crosshair(
     painter: &egui::Painter,
-    rect: egui::Rect,
+    content: egui::Rect,
+    image: egui::Rect,
     axis: SliceAxis,
     cursor: [u32; 3],
     width: u32,
     height: u32,
 ) {
-    let (u, v) = match axis {
-        SliceAxis::Axial => (cursor[0], cursor[1]),
-        SliceAxis::Coronal => (cursor[0], cursor[2]),
-        SliceAxis::Sagittal => (cursor[1], cursor[2]),
+    const GAP: f32 = 12.0;
+    let (u, v, vertical, horizontal) = match axis {
+        SliceAxis::Axial => (
+            cursor[0],
+            cursor[1],
+            SliceAxis::Sagittal,
+            SliceAxis::Coronal,
+        ),
+        SliceAxis::Coronal => (cursor[0], cursor[2], SliceAxis::Sagittal, SliceAxis::Axial),
+        SliceAxis::Sagittal => (cursor[1], cursor[2], SliceAxis::Coronal, SliceAxis::Axial),
     };
-    let x = rect.left() + (u as f32 + 0.5) / width as f32 * rect.width();
-    let y = rect.top() + (v as f32 + 0.5) / height as f32 * rect.height();
-    let stroke = egui::Stroke::new(1.0, YELLOW);
-    painter.line_segment(
-        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-        stroke,
-    );
-    painter.line_segment(
-        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-        stroke,
-    );
+    let x = image.left() + (u as f32 + 0.5) / width as f32 * image.width();
+    let y = image.top() + (v as f32 + 0.5) / height as f32 * image.height();
+    let rim = Color32::from_black_alpha(130);
+    for (stroke_width, color) in [(3.0, Some(rim)), (1.0, None)] {
+        let stroke = |plane| {
+            egui::Stroke::new(
+                stroke_width,
+                color.unwrap_or_else(|| theme::plane_color(plane)),
+            )
+        };
+        for (from, to) in [(content.top(), y - GAP), (y + GAP, content.bottom())] {
+            if from < to {
+                painter.vline(x, from..=to, stroke(vertical));
+            }
+        }
+        for (from, to) in [(content.left(), x - GAP), (x + GAP, content.right())] {
+            if from < to {
+                painter.hline(from..=to, y, stroke(horizontal));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -5382,14 +5299,9 @@ fn paint_brush_preview(
     height: u32,
     voxels: &[[u32; 3]],
     kind: VoxelHighlightKind,
-    forced_colors: bool,
 ) {
     let painter = painter.with_clip_rect(painter.clip_rect().intersect(image_rect));
-    let color = if forced_colors {
-        [u8::MAX; 3]
-    } else {
-        kind.color()
-    };
+    let color = kind.color();
     let fill = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], kind.fill_alpha());
     let outline =
         Color32::from_rgba_unmultiplied(color[0], color[1], color[2], kind.outline_alpha());
@@ -5441,7 +5353,7 @@ fn paint_brush_preview(
     painter.extend(outlines);
 }
 
-fn paint_fly_reticle(painter: &egui::Painter, content: egui::Rect, forced_colors: bool) {
+fn paint_fly_reticle(painter: &egui::Painter, content: egui::Rect) {
     let painter = painter.with_clip_rect(content);
     let center = content.center();
     let gap = 3.0;
@@ -5466,24 +5378,12 @@ fn paint_fly_reticle(painter: &egui::Painter, content: egui::Rect, forced_colors
     ];
     for segment in segments {
         painter.line_segment(segment, egui::Stroke::new(3.5, Color32::BLACK));
-        painter.line_segment(
-            segment,
-            egui::Stroke::new(1.5, if forced_colors { Color32::WHITE } else { TEAL }),
-        );
+        painter.line_segment(segment, egui::Stroke::new(1.5, TEAL));
     }
 }
 
-fn paint_interaction_hint(
-    painter: &egui::Painter,
-    content: egui::Rect,
-    text: &str,
-    forced_colors: bool,
-) {
-    let text_color = if forced_colors {
-        Color32::WHITE
-    } else {
-        theme::MUTED
-    };
+fn paint_interaction_hint(painter: &egui::Painter, content: egui::Rect, text: &str) {
+    let text_color = theme::MUTED;
     let galley = painter.layout_no_wrap(
         text.to_owned(),
         egui::FontId::proportional(12.0),
@@ -5494,26 +5394,11 @@ fn paint_interaction_hint(
         egui::pos2(content.left() + 6.0, content.bottom() - size.y - 6.0),
         size,
     );
-    painter.rect_filled(
-        rect,
-        if forced_colors { 0.0 } else { theme::RADIUS_SM },
-        if forced_colors {
-            Color32::BLACK
-        } else {
-            theme::OVERLAY_BG
-        },
-    );
+    painter.rect_filled(rect, theme::RADIUS_SM, theme::OVERLAY_BG);
     painter.rect_stroke(
         rect,
-        if forced_colors { 0.0 } else { theme::RADIUS_SM },
-        egui::Stroke::new(
-            1.0,
-            if forced_colors {
-                Color32::WHITE
-            } else {
-                theme::OVERLAY_BORDER
-            },
-        ),
+        theme::RADIUS_SM,
+        egui::Stroke::new(1.0, theme::OVERLAY_BORDER),
         egui::StrokeKind::Inside,
     );
     painter.galley(rect.min + egui::vec2(6.0, 3.0), galley, text_color);
@@ -5638,18 +5523,18 @@ mod tests {
     #[test]
     fn every_button_palette_changes_fill_without_changing_border_width() {
         let palettes = [
-            ButtonPalette::selection(false, Some(ERASE_RED), false),
-            ButtonPalette::selection(true, Some(ERASE_RED), false),
-            ButtonPalette::secondary(false),
-            ButtonPalette::primary(false),
-            ButtonPalette::danger(false),
-            ButtonPalette::ghost(false),
-            ButtonPalette::secondary(true),
-            ButtonPalette::primary(true),
+            ButtonPalette::selection(false, Some(ERASE_RED)),
+            ButtonPalette::selection(true, Some(ERASE_RED)),
+            ButtonPalette::secondary(),
+            ButtonPalette::primary(),
+            ButtonPalette::danger(),
+            ButtonPalette::ghost(),
+            ButtonPalette::secondary(),
+            ButtonPalette::primary(),
         ];
 
         for palette in palettes {
-            assert_ne!(palette.inactive.fill, palette.hovered.fill);
+            assert_ne!(palette.inactive, palette.hovered);
             assert_eq!(palette.inactive.stroke.width, palette.hovered.stroke.width);
             assert_eq!(palette.inactive.stroke.width, palette.active.stroke.width);
         }
@@ -5658,10 +5543,10 @@ mod tests {
     #[test]
     fn repair_scroll_bar_has_distinct_idle_hover_and_active_states() {
         let context = egui::Context::default();
-        theme::apply(&context, false);
+        theme::apply(&context);
         let base = context.style_of(egui::Theme::Dark);
 
-        let styled = theme::scroll_bar_style(&base, false);
+        let styled = theme::scroll_bar_style(&base);
 
         assert!(!styled.spacing.scroll.floating);
         let rail = styled.visuals.extreme_bg_color;
@@ -5678,10 +5563,6 @@ mod tests {
         assert_ne!(thumbs[0], thumbs[1]);
         assert_ne!(thumbs[1], thumbs[2]);
         assert_eq!(base.visuals.widgets.inactive.bg_fill, theme::CONTROL);
-
-        let forced = theme::scroll_bar_style(&base, true);
-        assert_eq!(forced.visuals.widgets.inactive.bg_fill, Color32::WHITE);
-        assert_eq!(forced.visuals.widgets.hovered.bg_fill, Color32::WHITE);
     }
 
     #[test]
