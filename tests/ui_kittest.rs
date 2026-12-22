@@ -5,10 +5,12 @@ mod common;
 use std::{
     fs,
     path::PathBuf,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use eframe::App as _;
 use egui::accesskit::{Role, Toggled};
 use egui_kittest::{
     Harness,
@@ -349,10 +351,16 @@ fn zoomed_focused_slice_outline_is_clipped_to_its_editor() {
         .click();
     harness.step();
     harness.hover_at(editor.center());
-    harness.input_mut().modifiers = egui::Modifiers::CTRL;
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::CTRL));
     harness.input_mut().events.push(egui::Event::Zoom(2.5));
     harness.step();
-    harness.input_mut().modifiers = egui::Modifiers::NONE;
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     harness.step();
 
     fn collect_focus_outlines(
@@ -1016,6 +1024,7 @@ fn fly_speed_slider_keeps_its_minimum_when_the_viewport_captures() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, f32::MAX),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     harness.step();
@@ -1035,6 +1044,7 @@ fn fly_speed_slider_keeps_its_minimum_when_the_viewport_captures() {
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, 120.0),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     harness.step();
@@ -2757,6 +2767,7 @@ fn assert_brush_minimum_survives_fly_capture(
         unit: egui::MouseWheelUnit::Point,
         delta: egui::vec2(0.0, f32::MAX),
         phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
         modifiers: egui::Modifiers::NONE,
     });
     harness.step();
@@ -3037,9 +3048,70 @@ fn a_dropped_volume_opens_after_asking_about_unsaved_changes() {
 }
 
 fn drop_file(harness: &mut Harness<'_, VoxelInkApp>, path: &std::path::Path) {
-    harness.input_mut().dropped_files.push(egui::DroppedFile {
-        path: Some(path.to_owned()),
-        ..Default::default()
-    });
+    harness
+        .input_mut()
+        .dropped_files
+        .push(Arc::new(DroppedPath(path.to_owned())));
     harness.step();
+}
+
+#[derive(Debug)]
+struct DroppedPath(PathBuf);
+
+impl egui::DroppedFile for DroppedPath {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
+
+/// Presses the window's close button while the desktop does not draw the window, so only
+/// `App::logic` runs. Returns whether the window closes.
+fn closes_while_not_drawn(harness: &mut Harness<'_, VoxelInkApp>) -> bool {
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let ctx = harness.ctx.clone();
+    let output = ctx.run_logic(&input, |ctx| {
+        harness
+            .state_mut()
+            .logic(ctx, &mut eframe::Frame::_new_kittest());
+    });
+    !output
+        .viewport_commands
+        .get(&egui::ViewportId::ROOT)
+        .is_some_and(|commands| commands.contains(&egui::ViewportCommand::CancelClose))
+}
+
+#[test]
+fn closing_a_window_that_is_not_drawn_asks_about_unsaved_changes() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("volume.binvox");
+    write_binvox(&path, [2, 2, 1], &[0; 4]);
+    let mut harness = app_harness(Some(path));
+    wait_for_label(&mut harness, "2 × 2 × 1");
+    wait_for_enabled(&mut harness, "Save");
+    harness.key_press(egui::Key::B);
+    harness.step();
+    harness.key_press(egui::Key::Enter);
+    harness.step();
+    wait_for_label(&mut harness, "modified");
+    wait_for_enabled(&mut harness, "Save");
+
+    assert!(!closes_while_not_drawn(&mut harness));
+    harness.step();
+    wait_for_label(&mut harness, "Save changes?");
+}
+
+#[test]
+fn a_window_without_changes_closes_while_it_is_not_drawn() {
+    let mut harness = app_harness(None);
+    assert!(closes_while_not_drawn(&mut harness));
 }

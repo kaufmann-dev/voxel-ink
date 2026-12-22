@@ -1,8 +1,8 @@
 //! Flat widgets and vector icons in `trislice`'s style. Buttons take a palette.
 
 use egui::{
-    Align, Color32, FontId, Frame, Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
-    Shape, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
+    Align, Color32, FontId, Frame, Layout, Margin, Painter, Pos2, Rect, Response, RichText, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, pos2, vec2,
 };
 
 use crate::theme::{self, ButtonPalette};
@@ -280,7 +280,7 @@ impl Widget for Button<'_> {
         let (rect, response) = ui.allocate_exact_size(vec2(width, self.height), Sense::click());
         response.widget_info(|| WidgetInfo {
             selected: self.selected,
-            ..WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), self.name)
+            ..WidgetInfo::labeled(Role::Button, ui.is_enabled(), self.name)
         });
         let look = if response.is_pointer_button_down_on() {
             self.palette.active
@@ -349,7 +349,7 @@ fn paint_keycap(ui: &Ui, right: Pos2, text: &str) {
 
 /// Paints a card over the whole window while a file is dragged over it.
 pub fn drop_overlay(ctx: &egui::Context, text: &str) {
-    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop"));
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop"));
     let painter = ctx.layer_painter(layer);
     let screen = ctx.content_rect();
     painter.rect_filled(
@@ -533,7 +533,7 @@ pub fn modal(
     let mut close = false;
     let mut clicked = None;
     let visuals = ctx.global_style().visuals.clone();
-    let id = egui::Id::new(("modal", title));
+    let id = egui::Id::unique(("modal", title));
     let layer = egui::Modal::default_area(id).layer();
     if !ctx.memory(|memory| memory.areas().visible_last_frame(&layer)) {
         // egui measures a new dialog in an invisible pass and centres it in the next one. Doing both

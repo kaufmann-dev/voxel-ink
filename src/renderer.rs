@@ -2439,7 +2439,7 @@ impl GpuVolumeRenderer {
                 module: &shader,
                 entry_point: Some("vertex_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<CompactQuad>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
@@ -2459,7 +2459,7 @@ impl GpuVolumeRenderer {
                             shader_location: 3,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -2493,7 +2493,7 @@ impl GpuVolumeRenderer {
                 entry_point: Some("leak_vertex_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[
-                    wgpu::VertexBufferLayout {
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: size_of::<CompactQuad>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &[
@@ -2513,8 +2513,8 @@ impl GpuVolumeRenderer {
                                 shader_location: 3,
                             },
                         ],
-                    },
-                    wgpu::VertexBufferLayout {
+                    }),
+                    Some(wgpu::VertexBufferLayout {
                         array_stride: size_of::<PackedLeakDistance>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
                         attributes: &[wgpu::VertexAttribute {
@@ -2522,7 +2522,7 @@ impl GpuVolumeRenderer {
                             offset: 0,
                             shader_location: 2,
                         }],
-                    },
+                    }),
                 ],
             },
             fragment: Some(wgpu::FragmentState {
@@ -2560,7 +2560,7 @@ impl GpuVolumeRenderer {
                 module: &highlight_shader,
                 entry_point: Some("highlight_vertex_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<HighlightFace>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &[
@@ -2575,7 +2575,7 @@ impl GpuVolumeRenderer {
                             shader_location: 1,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &highlight_shader,
@@ -5508,6 +5508,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         let (device, queue) =
@@ -5771,7 +5772,7 @@ mod tests {
             .recv()
             .expect("readback callback must run")
             .expect("distant thin-sheet readback buffer must map");
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let sample = |x: u32| {
             let offset = ((HEIGHT / 2 * WIDTH + x) * 4) as usize;
             [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
@@ -5802,6 +5803,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         let (device, queue) =
@@ -6019,7 +6021,7 @@ mod tests {
             .recv()
             .expect("readback callback must run")
             .expect("readback buffer must map");
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let mut surface_mask = vec![false; (WIDTH * HEIGHT) as usize];
         let mut highlight_mask = vec![false; (WIDTH * HEIGHT) as usize];
         for (index, pixel) in pixels.chunks_exact(4).enumerate() {
@@ -6074,6 +6076,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         let (device, queue) =
@@ -6263,7 +6266,7 @@ mod tests {
             .recv()
             .expect("readback callback must run")
             .expect("occupancy-normal readback buffer must map");
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let luminance = |x: u32| {
             let pixel = ((HEIGHT / 2 * WIDTH + x) * 4) as usize;
             u16::from(pixels[pixel]) + u16::from(pixels[pixel + 1]) + u16::from(pixels[pixel + 2])
@@ -6290,6 +6293,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         let (device, queue) =
@@ -6528,7 +6532,7 @@ mod tests {
             .recv()
             .expect("readback callback must run")
             .expect("grazing front-face readback buffer must map");
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let sample = |x: u32| {
             let offset = ((HEIGHT / 2 * WIDTH + x) * 4) as usize;
             [pixels[offset], pixels[offset + 1], pixels[offset + 2]]
@@ -6559,6 +6563,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         let info = adapter.get_info();
@@ -6988,6 +6993,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         assert!(leak_compute_supported(&adapter));
@@ -7090,7 +7096,7 @@ mod tests {
             .recv()
             .expect("readback callback must run")
             .expect("readback buffer must map");
-        let bytes = slice.get_mapped_range();
+        let bytes = slice.get_mapped_range().unwrap();
         let words = bytes
             .chunks_exact(4)
             .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
@@ -7303,7 +7309,7 @@ mod tests {
             .recv()
             .expect("readback callback must run")
             .expect("leak-light readback buffer must map");
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let sample_rgb = |x: u32| {
             let pixel = ((HEIGHT / 2 * WIDTH + x) * 4) as usize;
             [pixels[pixel + 2], pixels[pixel + 1], pixels[pixel]]
@@ -7367,6 +7373,7 @@ mod tests {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
+            apply_limit_buckets: false,
         }))
         .expect("Mesa software Vulkan adapter must be available");
         let (device, queue) =
@@ -7563,7 +7570,7 @@ mod tests {
             })
             .expect("multilabel render must complete");
         receiver.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let sample_rgb = |x: u32| {
             let pixel = ((HEIGHT / 2 * bytes_per_row) + x * 4) as usize;
             [pixels[pixel + 2], pixels[pixel + 1], pixels[pixel]]
@@ -7653,7 +7660,7 @@ mod tests {
             })
             .expect("multilabel hide render must complete");
         receiver.recv().unwrap().unwrap();
-        let pixels = slice.get_mapped_range();
+        let pixels = slice.get_mapped_range().unwrap();
         let left_after = [
             pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH / 4) * 4 + 2) as usize],
             pixels[((HEIGHT / 2 * bytes_per_row) + (WIDTH / 4) * 4 + 1) as usize],

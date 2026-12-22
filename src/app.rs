@@ -1020,7 +1020,8 @@ impl VoxelInkApp {
                     .raw
                     .dropped_files
                     .iter()
-                    .find_map(|file| file.path.clone()),
+                    .map(|file| file.path().to_path_buf())
+                    .next(),
                 !input.raw.hovered_files.is_empty(),
             )
         });
@@ -1812,7 +1813,7 @@ ui.add_space(4.0);
                         });
                         seal_card.response.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Other,
+                                egui::Role::Unknown,
                                 true,
                                 "Seal openings workflow",
                             )
@@ -2110,7 +2111,7 @@ ui.add_space(4.0);
                         });
                         view_card.response.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Other,
+                                egui::Role::Unknown,
                                 true,
                                 "3D view settings",
                             )
@@ -2159,7 +2160,7 @@ ui.add_space(4.0);
                         });
                         fill_card.response.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Other,
+                                egui::Role::Unknown,
                                 true,
                                 "Fill interior workflow",
                             )
@@ -2167,7 +2168,7 @@ ui.add_space(4.0);
                     });
             });
         panel.response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Panel, true, "Repair volume controls")
+            egui::WidgetInfo::labeled(egui::Role::Pane, true, "Repair volume controls")
         });
     }
 
@@ -2388,16 +2389,12 @@ ui.add_space(4.0);
         let row_response = ui
             .interact(
                 grid.row_splitter,
-                ui.id().with("workspace-row-splitter"),
+                ui.scope_id().with("workspace-row-splitter"),
                 egui::Sense::drag(),
             )
             .on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical);
         row_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::ResizeHandle,
-                true,
-                "Resize workspace rows",
-            )
+            egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Resize workspace rows")
         });
         if row_response.dragged()
             && let Some(pointer) = row_response.interact_pointer_pos()
@@ -2446,16 +2443,12 @@ ui.add_space(4.0);
         let column_response = ui
             .interact(
                 grid.column_splitter,
-                ui.id().with("workspace-column-splitter"),
+                ui.scope_id().with("workspace-column-splitter"),
                 egui::Sense::drag(),
             )
             .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
         column_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::ResizeHandle,
-                true,
-                "Resize workspace columns",
-            )
+            egui::WidgetInfo::labeled(egui::Role::Splitter, true, "Resize workspace columns")
         });
         if column_response.dragged()
             && let Some(pointer) = column_response.interact_pointer_pos()
@@ -2736,15 +2729,11 @@ ui.add_space(4.0);
         let interaction_rect = image_rect.intersect(content);
         let response = ui.interact(
             interaction_rect,
-            ui.id().with(("slice", axis)),
+            ui.scope_id().with(("slice", axis)),
             egui::Sense::click_and_drag(),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Image,
-                true,
-                format!("{title} slice editor"),
-            )
+            egui::WidgetInfo::labeled(egui::Role::Image, true, format!("{title} slice editor"))
         });
         if response.has_focus() {
             self.pane_keyboard_focus = true;
@@ -3083,15 +3072,11 @@ ui.add_space(4.0);
         }
         let response = ui.interact(
             content,
-            ui.id().with("3d-volume-editor"),
+            ui.scope_id().with("3d-volume-editor"),
             egui::Sense::click_and_drag(),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Other,
-                true,
-                "Interactive 3D volume editor",
-            )
+            egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Interactive 3D volume editor")
         });
         let view_mode = self.scene.view_mode();
         let (primary_press_position, primary_release_position) =
@@ -3164,9 +3149,8 @@ ui.add_space(4.0);
                 egui::Label::new(egui::RichText::new(capture_text).color(theme::TEXT).small())
                     .truncate(),
             );
-            capture_response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Label, true, capture_text)
-            });
+            capture_response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, capture_text));
         }
         if response.has_focus() {
             self.pane_keyboard_focus = true;
@@ -4173,7 +4157,7 @@ ui.add_space(4.0);
                         .get(&axis)
                         .zip(self.textures.get(&axis))
                         .is_some_and(|(slice, texture)| {
-                            texture.size() == [slice.width as usize, slice.height as usize]
+                            texture.resolution() == [slice.width as usize, slice.height as usize]
                         });
                     if !can_patch_existing_texture {
                         self.refresh_texture(ctx, axis);
@@ -4253,7 +4237,7 @@ ui.add_space(4.0);
         pixels.extend(slice.pixels.iter().map(|&value| lut[usize::from(value)]));
         let image = egui::ColorImage::new([slice.width as usize, slice.height as usize], pixels);
         if let Some(texture) = self.textures.get_mut(&axis) {
-            if texture.size() == image.size {
+            if texture.resolution() == image.resolution() {
                 // A full `set` makes egui-wgpu recreate the GPU texture. A
                 // same-sized full-region patch updates the existing allocation.
                 texture.set_partial([0, 0], image, SLICE_TEXTURE_OPTIONS);
@@ -4551,9 +4535,9 @@ ui.add_space(4.0);
                 }
             }
         });
-        labels_card.response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Label controls")
-        });
+        labels_card
+            .response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Label controls"));
 
         if let Some(id) = select_label {
             self.preview_notice = None;
@@ -4653,7 +4637,7 @@ fn label_select_button(
 
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             ui.is_enabled(),
             selected,
             format!("Select label {}: {}", entry.id, entry.name),
@@ -4717,7 +4701,7 @@ fn visibility_eye_button(ui: &mut egui::Ui, visible: bool, label_name: &str) -> 
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             ui.is_enabled(),
             visible,
             if visible {
@@ -4735,13 +4719,33 @@ fn visibility_eye_button(ui: &mut egui::Ui, visible: bool, label_name: &str) -> 
 }
 
 impl eframe::App for VoxelInkApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    // Runs even while the desktop does not draw the window, when `ui` does not. Closing has to be
+    // decided here, or the window would close without asking about unsaved changes.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.suppress_fly_vertical_this_frame = false;
-        self.process_engine_events(&ctx);
+        self.process_engine_events(ctx);
         let _ = self.scene.reconcile_fly_collision();
-        self.enforce_fly_capture_invariants(&ctx);
-        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        self.process_dialog();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_exit {
+            self.release_fly_cursor(ctx);
+            if self.has_edit_interaction() {
+                self.cancel_edit_interaction();
+                self.preview_notice = Some("Current edit cancelled; close again to exit".into());
+            } else if self.prompt.is_none() {
+                self.guard_or_execute(GuardAction::Exit);
+            }
+            if !self.allow_exit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+        self.enforce_fly_capture_invariants(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.allow_exit {
+            return;
+        }
+        let ctx = ui.ctx().clone();
         let had_edit_interaction = self.has_edit_interaction();
         let captured_escape = self.fly_captured && consume_fly_key(&ctx, egui::Key::Escape);
         if captured_escape {
@@ -4751,31 +4755,11 @@ impl eframe::App for VoxelInkApp {
             && had_edit_interaction
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let focus_lost = had_edit_interaction && ctx.input(|input| !input.focused);
-        if escape_requested || focus_lost || (close_requested && had_edit_interaction) {
+        if escape_requested || focus_lost {
             self.cancel_edit_interaction();
         }
-        if close_requested {
-            self.release_fly_cursor(&ctx);
-        }
-        self.process_dialog();
         self.enforce_fly_capture_invariants(&ctx);
         self.retry_pending_edit_commands();
-        if close_requested {
-            if self.allow_exit {
-                return;
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if had_edit_interaction {
-                self.preview_notice = Some("Current edit cancelled; close again to exit".into());
-            } else if self.prompt.is_none() {
-                self.guard_or_execute(GuardAction::Exit);
-            }
-        }
-        if self.allow_exit {
-            self.cancel_edit_and_release_fly(&ctx);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
         // Tool selection must precede pane input so a shortcut and edit click
         // delivered in one frame cannot start a stroke with the previous tool.
         if !self.shortcuts_blocked() && !self.text_input_focused() {
@@ -5740,21 +5724,24 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0));
         let mut hovered = None;
         for events in [vec![egui::Event::PointerMoved(pointer)], Vec::new()] {
-            let _ = context.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let response = ui.interact(
-                        screen,
-                        ui.id().with("stationary-hover-target"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    hovered = persistent_hover_position(&response);
-                },
-            );
+            context
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let response = ui.interact(
+                            screen,
+                            ui.scope_id().with("stationary-hover-target"),
+                            egui::Sense::click_and_drag(),
+                        );
+                        hovered = persistent_hover_position(&response);
+                    },
+                )
+                .textures_delta
+                .clear();
         }
         assert_eq!(hovered, Some(pointer));
     }
@@ -5883,6 +5870,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 1.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
 
@@ -5896,12 +5884,14 @@ mod tests {
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, 2.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
         let point = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(-12.0, 4.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
 
@@ -5915,12 +5905,14 @@ mod tests {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, f32::MAX),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
         let page = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Page,
             delta: egui::vec2(0.0, 1.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
 
@@ -5942,21 +5934,24 @@ mod tests {
             ..Default::default()
         };
         let mut observed = (egui::Vec2::ZERO, 1.0);
-        let _ = context.run_ui(
-            egui::RawInput {
-                modifiers,
-                events: vec![egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(0.0, 1.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers,
-                }],
-                ..Default::default()
-            },
-            |ui| {
-                observed = ui.input(|input| (input.smooth_scroll_delta, input.zoom_delta()));
-            },
-        );
+        context
+            .run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, 1.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    observed = ui.input(|input| (input.smooth_scroll_delta, input.zoom_delta()));
+                },
+            )
+            .textures_delta
+            .clear();
 
         assert_eq!(observed.0, egui::Vec2::ZERO);
         assert!(observed.1 > 1.0);
@@ -5983,6 +5978,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, amount),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: egui::Modifiers::NONE,
         };
 
