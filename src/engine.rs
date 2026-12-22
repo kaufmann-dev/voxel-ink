@@ -1237,7 +1237,7 @@ impl EngineState {
                 if outcome.mode != SaveMode::Copy
                     && let Some(document) = self.document.as_mut()
                 {
-                    document.mark_saved(outcome.identity, outcome.variant, true);
+                    document.mark_saved(outcome.identity, outcome.variant);
                 }
                 if let Some(document) = &self.document {
                     self.emit(EngineEvent::Saved {

@@ -4,8 +4,8 @@ use crate::{
     AppError, Result,
     cancel::CancellationToken,
     codecs::{
-        CodecSaveState, DecodeOptions, DecodedVolume, EncodeOptions, FormatFamily, SourceVariant,
-        VolumeCodec, VoxMetadata,
+        CodecSaveState, DecodeOptions, DecodedVolume, EncodeOptions, SourceVariant, VolumeCodec,
+        VoxMetadata,
     },
     error::{MAX_INPUT_BYTES, checked_voxel_count},
     labels::{LabelDescriptor, LabelMask},
@@ -25,10 +25,6 @@ pub static VOX_CODEC: VoxCodec = VoxCodec;
 pub struct VoxCodec;
 
 impl VolumeCodec for VoxCodec {
-    fn family(&self) -> FormatFamily {
-        FormatFamily::Vox
-    }
-
     fn decode(
         &self,
         reader: &mut dyn Read,

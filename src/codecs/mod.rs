@@ -111,17 +111,6 @@ pub enum CodecSaveState {
     Vox(VoxMetadata),
 }
 
-impl CodecSaveState {
-    #[must_use]
-    pub const fn family(&self) -> FormatFamily {
-        match self {
-            Self::Nifti(_) => FormatFamily::Nifti,
-            Self::Binvox(_) => FormatFamily::Binvox,
-            Self::Vox(_) => FormatFamily::Vox,
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct DecodedVolume {
     pub occupancy: Vec<u8>,
@@ -143,8 +132,6 @@ pub struct EncodeOptions {
 }
 
 pub trait VolumeCodec: Send + Sync {
-    fn family(&self) -> FormatFamily;
-
     fn decode(
         &self,
         reader: &mut dyn Read,

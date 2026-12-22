@@ -18,7 +18,7 @@ use voxel_ink::{
     },
     mesh::{
         ChunkCoord, CompactQuad, MeshJobTag, MeshUpdatePriority, bounded_mesh_queue,
-        mesh_queue_capacity, mesh_result_is_stale,
+        mesh_queue_capacity,
     },
     volume::{SliceAxis, Tool},
 };
@@ -34,10 +34,10 @@ fn mesh_tags_reject_each_stale_identity_dimension() {
         edit_generation: 0,
         chunk: ChunkCoord::new(1, 2, 3),
     };
-    assert!(!mesh_result_is_stale(tag, 7, 11, 3));
-    assert!(mesh_result_is_stale(tag, 8, 11, 3));
-    assert!(mesh_result_is_stale(tag, 7, 12, 3));
-    assert!(mesh_result_is_stale(tag, 7, 11, 4));
+    assert!(!tag.is_stale(7, 11, 3));
+    assert!(tag.is_stale(8, 11, 3));
+    assert!(tag.is_stale(7, 12, 3));
+    assert!(tag.is_stale(7, 11, 4));
 }
 
 #[test]

@@ -635,11 +635,6 @@ impl VolumeDocument {
         self.protect_other_labels
     }
 
-    #[must_use]
-    pub const fn label_table(&self) -> &LabelTable {
-        &self.labels
-    }
-
     pub fn set_active_label(&mut self, id: u8) -> Result<()> {
         if !self.labels.contains(id) {
             return Err(AppError::InvalidDimensions(format!(
@@ -1095,15 +1090,12 @@ impl VolumeDocument {
         self.redo.last().map(Transaction::changed_voxels)
     }
 
-    pub fn mark_saved(&mut self, identity: SourceIdentity, variant: SourceVariant, adopt: bool) {
-        if adopt {
-            self.source_identity = identity;
-            self.source_variant = variant;
-        }
+    pub fn mark_saved(&mut self, identity: SourceIdentity, variant: SourceVariant) {
+        self.source_identity = identity;
+        self.source_variant = variant;
         self.saved_revision = self.revision;
         self.normalized_non_binary = false;
         self.label_table_dirty = false;
-        self.labels.clear_modified();
     }
 
     #[must_use]

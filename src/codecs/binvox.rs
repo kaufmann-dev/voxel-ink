@@ -4,8 +4,8 @@ use crate::{
     AppError, Result,
     cancel::CancellationToken,
     codecs::{
-        BinvoxMetadata, CodecSaveState, DecodeOptions, DecodedVolume, EncodeOptions, FormatFamily,
-        SourceVariant, VolumeCodec,
+        BinvoxMetadata, CodecSaveState, DecodeOptions, DecodedVolume, EncodeOptions, SourceVariant,
+        VolumeCodec,
     },
     error::{MAX_INPUT_BYTES, checked_voxel_count},
     volume::{SpatialUnits, VolumeGeometry, VolumeView},
@@ -22,10 +22,6 @@ pub static BINVOX_CODEC: BinvoxCodec = BinvoxCodec;
 pub struct BinvoxCodec;
 
 impl VolumeCodec for BinvoxCodec {
-    fn family(&self) -> FormatFamily {
-        FormatFamily::Binvox
-    }
-
     fn decode(
         &self,
         reader: &mut dyn Read,

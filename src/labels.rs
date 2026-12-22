@@ -149,7 +149,6 @@ struct LabelRecord {
 pub struct LabelTable {
     records: BTreeMap<u8, LabelRecord>,
     is_multilabel: bool,
-    modified: bool,
 }
 
 /// High-contrast sRGB colors designed for dark backgrounds and 3D shading legibility.
@@ -296,22 +295,12 @@ impl LabelTable {
         Self {
             records,
             is_multilabel,
-            modified: false,
         }
     }
 
     #[must_use]
     pub const fn is_multilabel(&self) -> bool {
         self.is_multilabel
-    }
-
-    #[must_use]
-    pub const fn is_modified(&self) -> bool {
-        self.modified
-    }
-
-    pub const fn clear_modified(&mut self) {
-        self.modified = false;
     }
 
     #[must_use]
@@ -365,7 +354,6 @@ impl LabelTable {
         );
         self.is_multilabel =
             self.is_multilabel || self.records.len() > 1 || id != 1 || !trimmed.is_empty();
-        self.modified = true;
         Ok(id)
     }
 
@@ -797,6 +785,5 @@ mod tests {
         let added = table.add_label(None, "jaw").unwrap();
         assert_eq!(added, 2);
         assert!(table.is_multilabel());
-        assert!(table.is_modified());
     }
 }

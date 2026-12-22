@@ -4,8 +4,8 @@ use crate::{
     AppError, Result,
     cancel::CancellationToken,
     codecs::{
-        CodecSaveState, DecodeOptions, DecodedVolume, EncodeOptions, Endian, FormatFamily,
-        NiftiExtension, NiftiMetadata, NiftiVersion, SourceVariant, VolumeCodec,
+        CodecSaveState, DecodeOptions, DecodedVolume, EncodeOptions, Endian, NiftiExtension,
+        NiftiMetadata, NiftiVersion, SourceVariant, VolumeCodec,
     },
     error::{MAX_INPUT_BYTES, checked_voxel_count},
     labels::parse_caret_label_table,
@@ -160,10 +160,6 @@ struct ParsedHeader {
 }
 
 impl VolumeCodec for NiftiCodec {
-    fn family(&self) -> FormatFamily {
-        FormatFamily::Nifti
-    }
-
     fn decode(
         &self,
         reader: &mut dyn Read,

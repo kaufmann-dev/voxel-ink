@@ -806,16 +806,6 @@ impl MeshJobTag {
     }
 }
 
-#[must_use]
-pub const fn mesh_result_is_stale(
-    tag: MeshJobTag,
-    current_epoch: u64,
-    current_revision: u64,
-    current_chunk_generation: u64,
-) -> bool {
-    tag.is_stale(current_epoch, current_revision, current_chunk_generation)
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChunkMesh {
     pub quads: Vec<CompactQuad>,
@@ -1826,40 +1816,6 @@ fn add_invalidated_chunks_for_row_range(
     }
 }
 
-#[must_use]
-pub fn invalidated_chunks_for_indices_bounded(
-    dimensions: [u32; 3],
-    indices: impl IntoIterator<Item = u32>,
-    maximum_chunks: usize,
-) -> Option<Vec<ChunkCoord>> {
-    let plane = u64::from(dimensions[0]).checked_mul(u64::from(dimensions[1]))?;
-    let volume = plane.checked_mul(u64::from(dimensions[2]))?;
-    if plane == 0 {
-        return Some(Vec::new());
-    }
-    let mut invalidated = BTreeSet::new();
-    for index in indices {
-        let index = u64::from(index);
-        if index >= volume {
-            continue;
-        }
-        let z = index / plane;
-        let remainder = index % plane;
-        let y = remainder / u64::from(dimensions[0]);
-        let x = remainder % u64::from(dimensions[0]);
-        let voxel = [
-            u32::try_from(x).ok()?,
-            u32::try_from(y).ok()?,
-            u32::try_from(z).ok()?,
-        ];
-        add_invalidated_chunks(&mut invalidated, dimensions, voxel);
-        if invalidated.len() > maximum_chunks {
-            return None;
-        }
-    }
-    Some(invalidated.into_iter().collect())
-}
-
 fn add_invalidated_chunks(
     invalidated: &mut BTreeSet<ChunkCoord>,
     dimensions: [u32; 3],
@@ -2020,11 +1976,6 @@ impl MeshMemoryBudget {
         Some(reservation)
     }
 
-    pub fn clear_reservations(&mut self) {
-        self.reservations.clear();
-        self.used = self.chunks.values().copied().sum();
-    }
-
     /// Accounts for the compact GPU instances in a replacement chunk mesh.
     ///
     /// # Errors
@@ -2037,26 +1988,6 @@ impl MeshMemoryBudget {
         mesh: &ChunkMesh,
     ) -> std::result::Result<(), MeshBudgetError> {
         self.try_replace(chunk, mesh.gpu_bytes())
-    }
-
-    /// Accounts for a mesh and cancels the shared batch if the cap is exceeded.
-    ///
-    /// # Errors
-    ///
-    /// Returns a mesh budget limit or accounting-allocation error under the same
-    /// conditions as [`Self::try_replace`]. Allocation failures do not cancel
-    /// the batch because retry policy belongs to the caller.
-    pub fn try_replace_mesh_or_cancel(
-        &mut self,
-        chunk: ChunkCoord,
-        mesh: &ChunkMesh,
-        batch_cancellation: &CancellationToken,
-    ) -> std::result::Result<(), MeshBudgetError> {
-        let result = self.try_replace_mesh(chunk, mesh);
-        if matches!(result, Err(MeshBudgetError::Limit { .. })) {
-            batch_cancellation.cancel();
-        }
-        result
     }
 
     pub fn remove(&mut self, chunk: ChunkCoord) -> usize {
@@ -2708,7 +2639,6 @@ mod tests {
         assert_eq!(mesh.quads.len(), 98_304);
         assert_eq!(mesh.gpu_bytes(), 98_304 * size_of::<CompactQuad>());
 
-        let cancellation = CancellationToken::default();
         let mut budget = MeshMemoryBudget::default();
         let accepted = MAX_MESH_BYTES / mesh.gpu_bytes();
         for index in 0..accepted {
@@ -2718,15 +2648,13 @@ mod tests {
         }
         let before = budget.used_bytes();
         assert!(matches!(
-            budget.try_replace_mesh_or_cancel(
+            budget.try_replace_mesh(
                 ChunkCoord::new(u32::try_from(accepted).unwrap(), 0, 0),
-                &mesh,
-                &cancellation
+                &mesh
             ),
             Err(MeshBudgetError::Limit { .. })
         ));
         assert_eq!(budget.used_bytes(), before);
-        assert!(cancellation.is_cancelled());
     }
 
     #[test]

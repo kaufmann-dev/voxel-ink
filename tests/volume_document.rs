@@ -90,7 +90,7 @@ fn undo_redo_branching_uses_monotonic_unique_revisions() {
     assert_eq!(document.finish_stroke(), Some(3));
 
     let saved_identity = document.source_identity().clone();
-    document.mark_saved(saved_identity, SourceVariant::Binvox { version: 1 }, false);
+    document.mark_saved(saved_identity, SourceVariant::Binvox { version: 1 });
     assert_eq!(document.saved_revision(), 3);
     assert!(!document.summary().is_dirty());
 
@@ -114,28 +114,23 @@ fn undo_redo_branching_uses_monotonic_unique_revisions() {
 #[test]
 fn normalized_import_starts_dirty_and_mark_saved_clears_normalization() {
     let mut document = make_document([1, 1, 1], vec![1], true);
-    let original_identity = document.source_identity().clone();
     assert_eq!(document.revision(), 1);
     assert_eq!(document.saved_revision(), 0);
     assert!(document.summary().is_dirty());
     assert!(document.summary().normalized_non_binary);
 
-    let ignored_identity = SourceIdentity {
+    let saved_identity = SourceIdentity {
         canonical_path: std::env::temp_dir().join("a-copy.binvox"),
         size: 99,
         modified: SystemTime::now(),
         sha256: [7; 32],
     };
-    document.mark_saved(
-        ignored_identity,
-        SourceVariant::Binvox { version: 2 },
-        false,
-    );
+    document.mark_saved(saved_identity.clone(), SourceVariant::Binvox { version: 2 });
 
-    assert_eq!(document.source_identity(), &original_identity);
+    assert_eq!(document.source_identity(), &saved_identity);
     assert_eq!(
         document.source_variant(),
-        SourceVariant::Binvox { version: 1 }
+        SourceVariant::Binvox { version: 2 }
     );
     assert_eq!(document.saved_revision(), 1);
     assert!(!document.summary().is_dirty());
