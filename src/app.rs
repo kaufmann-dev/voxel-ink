@@ -2150,7 +2150,11 @@ ui.add_space(4.0);
                             } else {
                                 "Show the active label before filling enclosed cavities."
                             };
-                            if response.on_hover_text(fill_tooltip).clicked() {
+                            if response
+                                .on_hover_text(fill_tooltip)
+                                .on_disabled_hover_text(fill_tooltip)
+                                .clicked()
+                            {
                                 self.preview_notice = None;
                                 self.clear_brush_preview();
                                 if let Err(error) = self.engine.start_fill_enclosed_cavities() {
@@ -4456,6 +4460,7 @@ ui.add_space(4.0);
                         Button::new("+ Add label", ButtonPalette::secondary()).width(ui.available_width()),
                     )
                     .on_hover_text(tooltip)
+                    .on_disabled_hover_text(tooltip)
                     .clicked()
                 {
                     self.adding_label = true;

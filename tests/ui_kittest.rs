@@ -2387,6 +2387,33 @@ fn enter_adds_the_typed_label_and_escape_closes_the_form() {
 }
 
 #[test]
+fn a_disabled_fill_action_explains_itself_on_hover() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("hidden-label.nii");
+    write_nifti_u8(&path, [5, 5, 5], &[1; 125]);
+    let mut harness = app_harness(Some(path));
+    wait_for_label(&mut harness, "5 × 5 × 5");
+    harness.get_by_label("Hide Label 1").click_accesskit();
+    wait_for_label(&mut harness, "Active label is hidden");
+
+    harness
+        .get_by_label("Fill enclosed cavities")
+        .scroll_to_me();
+    for _ in 0..8 {
+        harness.step();
+    }
+    let center = harness
+        .get_by_label("Fill enclosed cavities")
+        .rect()
+        .center();
+    harness.hover_at(center);
+    wait_for_label(
+        &mut harness,
+        "Show the active label before filling enclosed cavities.",
+    );
+}
+
+#[test]
 fn changed_source_surfaces_error_then_refuses_overwrite() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("changed.binvox");
