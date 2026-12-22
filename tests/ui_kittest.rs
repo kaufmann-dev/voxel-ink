@@ -1944,6 +1944,91 @@ fn four_view_splitters_resize_the_grid_and_survive_full_screen_restore() {
 }
 
 #[test]
+fn arrow_keys_in_a_focused_pane_move_the_cursor_without_resizing_the_grid() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("arrow-focus.binvox");
+    write_binvox(&path, [9, 9, 9], &[0; 729]);
+    let mut harness = app_harness(Some(path));
+    wait_for_label(&mut harness, "9 × 9 × 9");
+
+    let splitters = |harness: &Harness<'_, VoxelInkApp>| {
+        ["Resize workspace rows", "Resize workspace columns"].map(|label| {
+            harness
+                .get_by_role_and_label(Role::Splitter, label)
+                .rect()
+                .center()
+        })
+    };
+    let before = splitters(&harness);
+    harness
+        .get_by_role_and_label(Role::Image, "Coronal slice editor")
+        .click();
+    harness.step();
+    harness.step();
+    wait_for_label(&mut harness, "cursor 4, 4, 4");
+
+    for (key, cursors) in [
+        (
+            egui::Key::ArrowDown,
+            ["cursor 4, 4, 3", "cursor 4, 4, 2", "cursor 4, 4, 1"],
+        ),
+        (
+            egui::Key::ArrowUp,
+            ["cursor 4, 4, 2", "cursor 4, 4, 3", "cursor 4, 4, 4"],
+        ),
+        (
+            egui::Key::ArrowLeft,
+            ["cursor 3, 4, 4", "cursor 2, 4, 4", "cursor 1, 4, 4"],
+        ),
+        (
+            egui::Key::ArrowRight,
+            ["cursor 2, 4, 4", "cursor 3, 4, 4", "cursor 4, 4, 4"],
+        ),
+    ] {
+        for cursor in cursors {
+            harness.key_press(key);
+            harness.step();
+            wait_for_label(&mut harness, cursor);
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Image, "Coronal slice editor")
+                    .accesskit_node()
+                    .is_focused(),
+                "{key:?} moved the keyboard focus out of the pane"
+            );
+        }
+    }
+    assert_eq!(splitters(&harness), before);
+}
+
+#[test]
+fn arrow_keys_keep_a_focused_splitter_focused() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("splitter-focus.binvox");
+    write_binvox(&path, [4, 3, 2], &[0; 24]);
+    let mut harness = app_harness(Some(path));
+    wait_for_label(&mut harness, "4 × 3 × 2");
+
+    for (label, key) in [
+        ("Resize workspace rows", egui::Key::ArrowDown),
+        ("Resize workspace columns", egui::Key::ArrowRight),
+    ] {
+        harness.get_by_role_and_label(Role::Splitter, label).focus();
+        harness.step();
+        harness.step();
+        for _ in 0..3 {
+            let before = harness.get_by_role_and_label(Role::Splitter, label).rect();
+            harness.key_press(key);
+            harness.step();
+            harness.step();
+            let splitter = harness.get_by_role_and_label(Role::Splitter, label);
+            assert!(splitter.accesskit_node().is_focused());
+            assert_ne!(splitter.rect(), before, "{label} ignored {key:?}");
+        }
+    }
+}
+
+#[test]
 fn fill_enclosed_cavities_is_a_single_clear_action_with_visible_feedback() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("make-solid.binvox");

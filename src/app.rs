@@ -2410,6 +2410,7 @@ ui.add_space(4.0);
             );
         }
         if row_response.has_focus() {
+            keep_arrow_keys(ui, row_response.id);
             let (pixel_delta, reset) = ui.input_mut(|input| {
                 let up = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
                 let down = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
@@ -2467,6 +2468,7 @@ ui.add_space(4.0);
             );
         }
         if column_response.has_focus() {
+            keep_arrow_keys(ui, column_response.id);
             let (pixel_delta, reset) = ui.input_mut(|input| {
                 let left = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
                 let right = input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
@@ -2746,6 +2748,7 @@ ui.add_space(4.0);
         });
         if response.has_focus() {
             self.pane_keyboard_focus = true;
+            keep_arrow_keys(ui, response.id);
             content_painter.rect_stroke(
                 image_rect,
                 theme::RADIUS_SM,
@@ -3167,6 +3170,7 @@ ui.add_space(4.0);
         }
         if response.has_focus() {
             self.pane_keyboard_focus = true;
+            keep_arrow_keys(ui, response.id);
             ui.painter().rect_stroke(
                 content,
                 theme::RADIUS_SM,
@@ -5122,6 +5126,21 @@ fn workspace_grid(workspace: egui::Rect, column_ratio: f32, row_ratio: f32) -> W
             egui::pos2(workspace.right(), bottom_edge),
         ),
     }
+}
+
+/// Stops egui from moving the keyboard focus to a neighbouring widget when a
+/// focused pane or splitter handles the arrow keys. Tab still moves the focus.
+fn keep_arrow_keys(ui: &egui::Ui, id: egui::Id) {
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
 }
 
 fn split_extent(span: f32, ratio: f32, minimum: f32) -> f32 {
