@@ -532,7 +532,8 @@ fn parse_dimensions(header: &[u8], version: NiftiVersion, endian: Endian) -> Res
         }
     }
     for (axis, &dimension) in dimensions.iter().enumerate().skip(4) {
-        if dimension != 1 {
+        // Writers leave either 0 or 1 in the dimensions that `dim[0]` does not count.
+        if dimension != 1 && !(axis > axis_count && dimension == 0) {
             return Err(unsupported(format!(
                 "dim[{axis}] is {dimension}; only one 3D scalar volume is supported"
             )));
@@ -2107,6 +2108,16 @@ mod tests {
                 .occupancy,
             [1]
         );
+    }
+
+    #[test]
+    fn accepts_zero_in_unused_dimensions() {
+        let mut bytes = fixture(NiftiVersion::One, Endian::Little, 2, 8, 1, &[1], 1.0, 0.0);
+        for axis in 4..8 {
+            Endian::Little.write_i16(&mut bytes, 40 + axis * 2, 0);
+        }
+        let decoded = decode(&bytes, NiftiVersion::One).expect("unused dimensions may be zero");
+        assert_eq!(decoded.occupancy, [1]);
     }
 
     #[test]
