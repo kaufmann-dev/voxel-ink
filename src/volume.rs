@@ -699,6 +699,8 @@ impl VolumeDocument {
                 extension.payload =
                     encode_caret_label_table(&descriptors, Some(&extension.payload));
             } else {
+                // Not 30, the code registered for Caret: nibabel, and so TotalSegmentator, cannot
+                // read the label names under that code.
                 metadata.extensions.push(NiftiExtension {
                     code: 0,
                     payload: encode_caret_label_table(&descriptors, None),
