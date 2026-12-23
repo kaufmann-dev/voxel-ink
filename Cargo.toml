@@ -43,10 +43,6 @@ criterion = { version = "0.8", features = ["html_reports"] }
 egui_kittest = { version = "=0.38.1", default-features = false, features = ["eframe", "wgpu"] }
 
 [[bench]]
-name = "storage"
-harness = false
-
-[[bench]]
 name = "hot_paths"
 harness = false
 
