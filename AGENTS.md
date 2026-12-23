@@ -20,6 +20,9 @@ VoxelInk targets Windows (x64), macOS (Apple Silicon and Intel, macOS 11+), and 
 
 Preserve NIfTI affine geometry through rendering, picking, editing, and saving. Keep UI work on the application side and long-running document operations in the engine command/event pipeline. Reuse existing stroke, history, highlight, and incremental-remesh paths instead of creating parallel edit behavior. Format families are deliberately not converted during Save as.
 
+- Rendering uses reversed-Z with `Depth32Float` (near is 1, far is 0, `GreaterEqual`), because a conventional projection lets distant thin sheets flicker in Fly. New pipelines and depth biases must follow it. Keep the constant highlight bias: the highlight lies exactly on the volume faces and breaks into shards without it.
+- All panes share one brush-preview channel that keeps only the latest request. Request a preview only from the hovered pane or a captured Fly view; a pane that asks every frame suppresses the previews of the others.
+
 ## Behavior to preserve
 
 - Voxel values `1..=255` are labels (`0` is empty). Unscaled integer NIfTI volumes in `0..=255` (preserving CaretExtension `<LabelTable>` metadata), MagicaVoxel `.vox` (`XYZI` + `RGBA`), and BINVOX 2 preserve label IDs without binary normalization; float, scaled, or out-of-range NIfTI sources binary-normalize (nonzero -> `1`) and warn before saving, and BINVOX 1 stays binary (`0..=1`). Saves go through a temporary file and refuse to overwrite a source changed by another program.
