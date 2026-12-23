@@ -2207,7 +2207,7 @@ ui.add_space(4.0);
                             ui,
                             "Cursor",
                             format!(
-                                "cursor {}, {}, {}",
+                                "{}, {}, {}",
                                 summary.cursor[0], summary.cursor[1], summary.cursor[2]
                             ),
                         );

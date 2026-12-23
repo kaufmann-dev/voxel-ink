@@ -660,10 +660,10 @@ fn loaded_document_has_synchronized_named_panes_and_keyboard_editing() {
 
     harness.key_press(egui::Key::ArrowRight);
     harness.step();
-    wait_for_label(&mut harness, "cursor 3, 1, 1");
+    wait_for_label(&mut harness, "3, 1, 1");
     harness.key_press(egui::Key::PageDown);
     harness.step();
-    wait_for_label(&mut harness, "cursor 3, 1, 0");
+    wait_for_label(&mut harness, "3, 1, 0");
 
     harness.key_press(egui::Key::B);
     harness.step();
@@ -1975,25 +1975,13 @@ fn arrow_keys_in_a_focused_pane_move_the_cursor_without_resizing_the_grid() {
         .click();
     harness.step();
     harness.step();
-    wait_for_label(&mut harness, "cursor 4, 4, 4");
+    wait_for_label(&mut harness, "4, 4, 4");
 
     for (key, cursors) in [
-        (
-            egui::Key::ArrowDown,
-            ["cursor 4, 4, 3", "cursor 4, 4, 2", "cursor 4, 4, 1"],
-        ),
-        (
-            egui::Key::ArrowUp,
-            ["cursor 4, 4, 2", "cursor 4, 4, 3", "cursor 4, 4, 4"],
-        ),
-        (
-            egui::Key::ArrowLeft,
-            ["cursor 3, 4, 4", "cursor 2, 4, 4", "cursor 1, 4, 4"],
-        ),
-        (
-            egui::Key::ArrowRight,
-            ["cursor 2, 4, 4", "cursor 3, 4, 4", "cursor 4, 4, 4"],
-        ),
+        (egui::Key::ArrowDown, ["4, 4, 3", "4, 4, 2", "4, 4, 1"]),
+        (egui::Key::ArrowUp, ["4, 4, 2", "4, 4, 3", "4, 4, 4"]),
+        (egui::Key::ArrowLeft, ["3, 4, 4", "2, 4, 4", "1, 4, 4"]),
+        (egui::Key::ArrowRight, ["2, 4, 4", "3, 4, 4", "4, 4, 4"]),
     ] {
         for cursor in cursors {
             harness.key_press(key);
