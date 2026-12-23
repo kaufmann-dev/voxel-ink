@@ -58,4 +58,4 @@ git tag v<version>
 git push origin v<version>
 ```
 
-The CI workflow then builds and publishes all installers under the stable asset names linked in `README.md`.
+The CI workflow then builds and publishes all installers under the stable asset names linked in `README.md`. If GitHub has no free Mac runner, the release goes out without the `.dmg`; rerun the failed jobs of that run later to add it.
